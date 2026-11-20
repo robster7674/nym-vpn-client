@@ -21,6 +21,9 @@ env:
   GIT_USER: NYM CI
   GIT_EMAIL: nymbot@lists.nymtech.net
 
+permissions:
+  contents: read
+
 jobs:
   macos-updater:
     runs-on: custom-macos-15
