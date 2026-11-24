@@ -51,16 +51,19 @@ impl SysInfo {
         }
     }
 
-    /// Generates a hash identifier based on the OS version, architecture, extra metadata, and host name.
+    /// Generates a hash identifier based on the OS version, architecture and extra metadata.
     /// Returns a hexadecimal string representation of the hash.
-    /// This identifier is used to identify the system in a way that is consistent across runs,
-    /// without revealing sensitive information.
+    ///
+    /// The host name is deliberately not part of the input: host names often contain the
+    /// user's name (e.g. "Robs-MacBook-Pro"), and an unsalted hash of a guessable host name
+    /// can be confirmed by anyone who knows or guesses it. The result is therefore a coarse
+    /// platform bucket shared by everyone on the same OS version and architecture, not a
+    /// per-installation identifier.
     pub fn hash_identifier(&self) -> String {
         let parts = [
             self.os_version.clone(),
             self.arch.clone(),
             self.extra.to_vec().join(" "),
-            sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string()),
         ];
 
         let os_name = parts.join(" ");
