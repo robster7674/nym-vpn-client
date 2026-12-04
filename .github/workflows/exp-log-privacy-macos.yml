@@ -1,0 +1,171 @@
+# Experiment for nymtech/nym-vpn-client#7403, fork only. Not part of the fix PR.
+# Builds the fix on macOS (clippy, tests) and runs a log probe against develop
+# (baseline) and the fix, checking the file log and the unified log.
+name: exp-log-privacy-macos
+
+on:
+  push:
+    branches: [exp/log-privacy-macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BASELINE_REF: b61518169c006fdc1f240e10614c8bcb704e9a67
+  FIX_REF: fed9362183090cadd9aeb9c92456091199a52205
+
+jobs:
+  checks:
+    name: fmt, clippy and tests (fix, macOS)
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Checkout fix
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.FIX_REF }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read tool versions
+        run: grep -E '^(RUST_VERSION|GOLANG_VERSION)=' .env >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c rustfmt,clippy
+          rustup default "$RUST_VERSION"
+
+      - name: Install Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GOLANG_VERSION }}
+          cache-dependency-path: wireguard/libwg/go.sum
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: "21.12"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build libwg
+        run: ./wireguard/build-wireguard-go.sh
+
+      - name: rustfmt
+        working-directory: nym-vpn-core
+        run: cargo fmt --check --all
+
+      - name: Clippy (workspace, all targets)
+        working-directory: nym-vpn-core
+        run: cargo clippy --workspace --all-targets --locked -F nym-ipc/xpc -- -Dwarnings
+
+      - name: Tests (touched crates)
+        working-directory: nym-vpn-core
+        run: |
+          cargo test --profile ci --locked \
+            -p nym-common -p nym-platform-metadata -p nym-socks5-proxy \
+            -p nym-vpn-account-controller -p nym-vpn-api-client -p nym-vpn-lib
+
+  probe:
+    name: log probe (${{ matrix.variant }}, macOS)
+    runs-on: macos-15
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, fix]
+    steps:
+      - name: Checkout experiment
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: exp
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout ${{ matrix.variant }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          ref: ${{ matrix.variant == 'fix' && env.FIX_REF || env.BASELINE_REF }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read tool versions
+        run: grep -E '^(RUST_VERSION|GOLANG_VERSION)=' src/.env >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Install Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GOLANG_VERSION }}
+          cache-dependency-path: src/wireguard/libwg/go.sum
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: "21.12"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build libwg
+        working-directory: src
+        run: ./wireguard/build-wireguard-go.sh
+
+      # Debug assertions off, so the probe takes the release-build path of the
+      # unified-log gate (the shipped daemon is a release build).
+      - name: Build probe
+        working-directory: src/nym-vpn-core
+        env:
+          CARGO_PROFILE_CI_DEBUG_ASSERTIONS: "false"
+        run: |
+          mkdir -p crates/nym-vpn-lib/examples
+          cp "$GITHUB_WORKSPACE/exp/.github/log-privacy-probe/log_privacy_probe.rs" crates/nym-vpn-lib/examples/
+          cargo build --profile ci --locked -p nym-vpn-lib --example log_privacy_probe
+
+      - name: Run probe
+        env:
+          RUST_LOG: ""
+        run: |
+          set -euo pipefail
+          probe="$GITHUB_WORKSPACE/src/nym-vpn-core/target/ci/examples/log_privacy_probe"
+          work="$RUNNER_TEMP/probe"
+          mkdir -p "$work/logs"
+          sudo log config --subsystem net.nymtech.vpn.agent --mode "level:debug"
+
+          run_probe() { # name, extra env
+            local name=$1; shift
+            local marker="log-privacy-probe-${GITHUB_RUN_ID}-${{ matrix.variant }}-$name"
+            echo "$marker" > "$work/marker-$name"
+            sudo log stream --level debug --style compact \
+              --predicate 'subsystem == "net.nymtech.vpn.agent"' > "$work/oslog-$name.txt" 2>&1 &
+            local stream=$!
+            sleep 3
+            env "$@" PROBE_MARKER="$marker" "$probe" "$work/logs" | tee "$work/probe-stdout-$name.txt"
+            sleep 3
+            sudo kill "$stream" || true
+            wait "$stream" 2>/dev/null || true
+          }
+
+          run_probe default
+          if [ "${{ matrix.variant }}" = fix ]; then
+            mv "$work/logs/probe.log" "$work/logs/probe-default.log.keep"
+            run_probe optin NYM_VPN_OS_LOG=1
+            mv "$work/logs/probe.log" "$work/logs/probe-optin.log"
+            mv "$work/logs/probe-default.log.keep" "$work/logs/probe.log"
+          fi
+          ls -la "$work" "$work/logs"
+
+      - name: Check results
+        run: exp/.github/log-privacy-probe/check.sh "${{ matrix.variant }}" "$RUNNER_TEMP/probe"
+
+      - name: Upload probe output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-${{ matrix.variant }}
+          path: ${{ runner.temp }}/probe
+          retention-days: 14
