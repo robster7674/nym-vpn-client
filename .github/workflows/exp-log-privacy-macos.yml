@@ -130,37 +130,10 @@ jobs:
           cargo build --profile ci --locked -p nym-vpn-lib --example log_privacy_probe
 
       - name: Run probe
-        env:
-          RUST_LOG: ""
-        run: |
-          set -euo pipefail
-          probe="$GITHUB_WORKSPACE/src/nym-vpn-core/target/ci/examples/log_privacy_probe"
-          work="$RUNNER_TEMP/probe"
-          mkdir -p "$work/logs"
-          sudo log config --subsystem net.nymtech.vpn.agent --mode "level:debug"
-
-          run_probe() { # name, extra env
-            local name=$1; shift
-            local marker="log-privacy-probe-${GITHUB_RUN_ID}-${{ matrix.variant }}-$name"
-            echo "$marker" > "$work/marker-$name"
-            sudo log stream --level debug --style compact \
-              --predicate 'subsystem == "net.nymtech.vpn.agent"' > "$work/oslog-$name.txt" 2>&1 &
-            local stream=$!
-            sleep 3
-            env "$@" PROBE_MARKER="$marker" "$probe" "$work/logs" | tee "$work/probe-stdout-$name.txt"
-            sleep 3
-            sudo kill "$stream" || true
-            wait "$stream" 2>/dev/null || true
-          }
-
-          run_probe default
-          if [ "${{ matrix.variant }}" = fix ]; then
-            mv "$work/logs/probe.log" "$work/logs/probe-default.log.keep"
-            run_probe optin NYM_VPN_OS_LOG=1
-            mv "$work/logs/probe.log" "$work/logs/probe-optin.log"
-            mv "$work/logs/probe-default.log.keep" "$work/logs/probe.log"
-          fi
-          ls -la "$work" "$work/logs"
+        run: >-
+          exp/.github/log-privacy-probe/run.sh "${{ matrix.variant }}"
+          "$GITHUB_WORKSPACE/src/nym-vpn-core/target/ci/examples/log_privacy_probe"
+          "$RUNNER_TEMP/probe" "$GITHUB_RUN_ID"
 
       - name: Check results
         run: exp/.github/log-privacy-probe/check.sh "${{ matrix.variant }}" "$RUNNER_TEMP/probe"
