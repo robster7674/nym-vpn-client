@@ -6,6 +6,9 @@ name: exp-log-privacy-macos
 on:
   push:
     branches: [exp/log-privacy-macos]
+  pull_request:
+    branches: [develop]
+    paths: [".github/workflows/exp-log-privacy-macos.yml", ".github/log-privacy-probe/**"]
   workflow_dispatch:
 
 permissions:
