@@ -6,6 +6,9 @@ parameters:
   run_log_privacy_exp:
     type: boolean
     default: false
+  checks_ref:
+    type: string
+    default: ""
 
 commands:
   setup-tree:
@@ -48,9 +51,12 @@ executors:
 jobs:
   checks:
     executor: mac
+    parameters:
+      ref:
+        type: string
     steps:
       - setup-tree:
-          ref: 11df150ddb4630c4001b264414978943d1a3cc0d
+          ref: << parameters.ref >>
       - run:
           name: rustfmt
           command: cd src/nym-vpn-core && cargo fmt --check --all
@@ -109,7 +115,8 @@ workflows:
   log-privacy-exp:
     when: << pipeline.parameters.run_log_privacy_exp >>
     jobs:
-      - checks
+      - checks:
+          ref: 11df150ddb4630c4001b264414978943d1a3cc0d
       - probe:
           name: probe-baseline
           variant: baseline
@@ -118,3 +125,8 @@ workflows:
           name: probe-fix
           variant: fix
           ref: 11df150ddb4630c4001b264414978943d1a3cc0d
+  checks-only:
+    when: << pipeline.parameters.checks_ref >>
+    jobs:
+      - checks:
+          ref: << pipeline.parameters.checks_ref >>
