@@ -50,7 +50,7 @@ jobs:
     executor: mac
     steps:
       - setup-tree:
-          ref: fed9362183090cadd9aeb9c92456091199a52205
+          ref: 11df150ddb4630c4001b264414978943d1a3cc0d
       - run:
           name: rustfmt
           command: cd src/nym-vpn-core && cargo fmt --check --all
@@ -117,4 +117,4 @@ workflows:
       - probe:
           name: probe-fix
           variant: fix
-          ref: fed9362183090cadd9aeb9c92456091199a52205
+          ref: 11df150ddb4630c4001b264414978943d1a3cc0d
