@@ -82,7 +82,7 @@ async fn run_vpn_service(cli_args: CliArgs, run_args: RunArgs) -> anyhow::Result
         .unwrap_or_default();
 
     let _sentry_guard = if global_config.sentry_monitoring {
-        nym_vpn_lib::sentry::init_sentry()
+        nym_vpn_lib::sentry::init_sentry(Some(&paths.data_dir))
     } else {
         None
     };

@@ -116,80 +116,6 @@ pub fn redact_account_ids(input: &str) -> String {
     out
 }
 
-/// Placeholder written in place of a redacted IP address or socket address.
-pub const REDACTED_IP: &str = "<ip>";
-
-/// Replaces every IPv4/IPv6 address or socket address (`1.2.3.4`, `1.2.3.4:51820`,
-/// `[2001:db8::1]:443`, `2001:db8::1`) in `input` with [REDACTED_IP].
-///
-/// Meant for text that leaves the device, such as error-report messages and
-/// breadcrumbs. Version-like strings with exactly four numeric parts
-/// (`1.2.3.4`) are redacted too.
-pub fn redact_ip_addresses(input: &str) -> String {
-    let is_candidate = |c: char| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '[' | ']');
-    // Addresses must stand on their own: a run glued to a word, as in the Rust path
-    // `state_machine::Error` (where `e::E` would parse as IPv6), is left alone.
-    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let is_addr = |text: &str| {
-        text.contains(['.', ':'])
-            && (text.parse::<std::net::IpAddr>().is_ok()
-                || text.parse::<std::net::SocketAddr>().is_ok()
-                || text
-                    .strip_prefix('[')
-                    .and_then(|t| t.strip_suffix(']'))
-                    .is_some_and(|t| t.parse::<std::net::Ipv6Addr>().is_ok()))
-    };
-
-    let mut out = String::with_capacity(input.len());
-    let mut run_start: Option<usize> = None;
-
-    let flush = |out: &mut String, start: usize, end: usize| {
-        let run = &input[start..end];
-        let prev_is_word = is_word(input[..start].chars().next_back());
-        let next_is_word = is_word(input[end..].chars().next());
-        // Trailing sentence punctuation is not part of an address.
-        let body = run.trim_end_matches(['.', ':']);
-        let suffix = &run[body.len()..];
-        // A leading ':' after a word is a separator ("addr:1.2.3.4"), not part of "::1".
-        let without_colons = body.trim_start_matches(':');
-        let prefix = &body[..body.len() - without_colons.len()];
-
-        let redacted_from = if next_is_word {
-            None
-        } else if !prev_is_word && is_addr(body) {
-            Some(0)
-        } else if (!prev_is_word || !prefix.is_empty()) && is_addr(without_colons) {
-            Some(prefix.len())
-        } else {
-            None
-        };
-
-        match redacted_from {
-            Some(offset) => {
-                out.push_str(&body[..offset]);
-                out.push_str(REDACTED_IP);
-                out.push_str(suffix);
-            }
-            None => out.push_str(run),
-        }
-    };
-
-    for (i, c) in input.char_indices() {
-        if is_candidate(c) {
-            run_start.get_or_insert(i);
-        } else {
-            if let Some(start) = run_start.take() {
-                flush(&mut out, start, i);
-            }
-            out.push(c);
-        }
-    }
-    if let Some(start) = run_start {
-        flush(&mut out, start, input.len());
-    }
-    out
-}
-
 impl<E: Error> ErrorExt for E {
     fn display_chain(&self) -> String {
         let mut s = format!("Error: {self}");
@@ -236,7 +162,7 @@ macro_rules! trace_err_chain {
 mod tests {
     use tracing_test::traced_test;
 
-    use super::{ErrorExt, redact_account_ids, redact_ip_addresses, redact_url_paths};
+    use super::{ErrorExt, redact_account_ids, redact_url_paths};
 
     #[test]
     fn redacts_account_ids() {
@@ -262,44 +188,6 @@ mod tests {
         ] {
             assert_eq!(redact_account_ids(text), text);
         }
-    }
-
-    #[test]
-    fn redacts_ip_and_socket_addresses() {
-        assert_eq!(
-            redact_ip_addresses(
-                "New tunnel state: Connected 192.0.2.10 [gw1] -> 198.51.100.7:51820, v6 2001:db8::1 and [2001:db8::2]:443."
-            ),
-            "New tunnel state: Connected <ip> [gw1] -> <ip>, v6 <ip> and <ip>."
-        );
-    }
-
-    #[test]
-    fn leaves_rust_paths_and_words_alone() {
-        for text in [
-            "nym_vpn_lib::tunnel_state_machine::Error",
-            "Database::Feed failed",
-            "cache::add",
-            "Error::cafe",
-            "MAC aa:bb:cc:dd:ee:ff at 12:30:45",
-        ] {
-            assert_eq!(redact_ip_addresses(text), text);
-        }
-    }
-
-    #[test]
-    fn redacts_loopback_zoned_and_prefixed_addresses() {
-        assert_eq!(
-            redact_ip_addresses("::1, fe80::1%en0, addr:192.0.2.1"),
-            "<ip>, <ip>%en0, addr:<ip>"
-        );
-    }
-
-    #[test]
-    fn keeps_non_address_text() {
-        let text =
-            "state: connecting, retry 3 in 1.5s, hash deadbeef, version 2026.12.1, ratio 10:1";
-        assert_eq!(redact_ip_addresses(text), text);
     }
 
     #[test]

@@ -39,7 +39,10 @@ impl From<LogLevel> for tracing::Level {
 pub fn initLogger(log_file_path: Option<PathBuf>, log_level: LogLevel, sentry_monitoring: bool) {
     let _ = SHARED_STATE.get_or_init(|| {
         let sentry_init_guard = if sentry_monitoring {
-            nym_vpn_lib::sentry::init_sentry()
+            // Kept next to the log file, in the app's own storage.
+            nym_vpn_lib::sentry::init_sentry(
+                log_file_path.as_deref().and_then(|path| path.parent()),
+            )
         } else {
             None
         };

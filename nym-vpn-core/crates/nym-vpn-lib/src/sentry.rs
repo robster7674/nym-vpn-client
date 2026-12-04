@@ -1,15 +1,46 @@
 // Copyright 2024 - Nym Technologies SA <contact@nymtech.net>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use nym_common::{redact_account_ids, redact_ip_addresses, redact_url_paths};
+use nym_common::{redact_account_ids, redact_url_paths};
 use sentry::{ClientInitGuard, protocol::Value};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
-/// Removes account IDs, IP addresses and URL paths (which carry account and device
-/// identifiers) from text that is sent to Sentry. URL paths go first: once an IP host is replaced
-/// by `<ip>`, the URL would no longer be recognised and its path would be kept.
+/// Name of the file that holds the random Sentry user ID of this installation.
+const INSTALL_ID_FILE: &str = "sentry-install-id";
+
+/// Removes account IDs and URL paths (which carry account and device identifiers) from text
+/// that is sent to Sentry.
 fn scrub(text: &str) -> String {
-    redact_account_ids(&redact_ip_addresses(&redact_url_paths(text)))
+    redact_account_ids(&redact_url_paths(text))
+}
+
+/// Returns the random ID of this installation, stored in `dir`. A new ID is generated when none
+/// is stored yet; if it can't be stored, it only lasts for this run.
+fn install_id(dir: Option<&Path>) -> String {
+    let path = dir.map(|dir| dir.join(INSTALL_ID_FILE));
+    if let Some(id) = path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|id| id.trim().to_owned())
+        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return id;
+    }
+
+    let id: String = rand::random::<[u8; 16]>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let Some(path) = path {
+        let stored = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, &id));
+        if let Err(err) = stored {
+            eprintln!("failed to store the Sentry install ID: {err}");
+        }
+    }
+    id
 }
 
 fn scrub_value(value: &mut Value) {
@@ -28,7 +59,9 @@ fn scrub_breadcrumb(breadcrumb: &mut sentry::Breadcrumb) {
     breadcrumb.data.values_mut().for_each(scrub_value);
 }
 
-pub fn init_sentry() -> Option<ClientInitGuard> {
+/// Initializes Sentry. `install_id_dir` is where the random per-installation user ID is kept;
+/// with `None`, a new ID is used for every run.
+pub fn init_sentry(install_id_dir: Option<&Path>) -> Option<ClientInitGuard> {
     let Some(dsn) = sentry_dsn() else {
         eprintln!("failed to init sentry: SENTRY_DSN is not set");
         return None;
@@ -81,9 +114,9 @@ pub fn init_sentry() -> Option<ClientInitGuard> {
             scope.set_tag("extra_metadata", os_info.extra.join(", "));
         }
         scope.set_user(Some(sentry::User {
-            // Coarse platform bucket (OS version, architecture, platform metadata);
-            // deliberately not unique per installation. See `hash_identifier`.
-            id: Some(os_info.hash_identifier()),
+            // Random, so events can be grouped per installation without being linked to the
+            // machine or the user.
+            id: Some(install_id(install_id_dir)),
             ip_address: None,
             ..Default::default()
         }));
@@ -109,13 +142,24 @@ pub fn sentry_dsn() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::scrub;
+    use super::{install_id, scrub};
 
     #[test]
-    fn scrubs_url_with_ip_host() {
+    fn scrubs_url_paths_and_account_ids_but_keeps_ips() {
         assert_eq!(
-            scrub("request for https://192.0.2.1:8080/api/v1/account/n1abc failed"),
-            "request for https://<ip>/<redacted> failed"
+            scrub(
+                "request for https://192.0.2.1:8080/api/v1/account/n1qyzx7e6k0v8hkya2cdefghj0234567890xyzac failed, account n1qyzx7e6k0v8hkya2cdefghj0234567890xyzac, gateway 198.51.100.7:51822"
+            ),
+            "request for https://192.0.2.1:8080/<redacted> failed, account <account>, gateway 198.51.100.7:51822"
         );
+    }
+
+    #[test]
+    fn install_id_is_random_and_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = install_id(Some(dir.path()));
+        assert_eq!(id.len(), 32);
+        assert_eq!(install_id(Some(dir.path())), id);
+        assert_ne!(install_id(None), id);
     }
 }
