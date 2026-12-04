@@ -63,9 +63,13 @@ jobs:
           no_output_timeout: 60m
           command: |
             cd src/nym-vpn-core
-            cargo test --profile ci --locked \
-              -p nym-common -p nym-platform-metadata -p nym-socks5-proxy \
-              -p nym-vpn-account-controller -p nym-vpn-api-client -p nym-vpn-lib
+            # nym-common is also a dependency from nymtech/nym, so plain names are ambiguous.
+            specs=()
+            for c in nym-common nym-platform-metadata nym-socks5-proxy \
+              nym-vpn-account-controller nym-vpn-api-client nym-vpn-lib; do
+              specs+=(-p "$(cargo pkgid --manifest-path "crates/$c/Cargo.toml")")
+            done
+            cargo test --profile ci --locked "${specs[@]}"
 
   probe:
     executor: mac
