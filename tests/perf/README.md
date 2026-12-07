@@ -35,7 +35,7 @@ of a connect is nearly empty. The off-CPU flamegraph shows where the wait was.
   than 3 times (idle, churn) the threshold is at least 20%. A change from 0 (failures, loss) is always flagged.
 - **Planted regressions** (`plants/*.patch`, applied at build time and never committed):
   - `connect-sleep` adds 1.5 s of waiting to the connect path.
-  - `packet-alloc` adds a 64 KiB allocation per mixnet packet.
+  - `packet-alloc` adds a 64 KiB allocation per packet received from the mixnet (the throughput test downloads).
   `report.md` says whether each was caught. If a patch no longer applies, the build fails loudly: refresh it.
 
 ## Running
@@ -53,7 +53,7 @@ python3 -m unittest discover -s tests -t .                         # the harness
 ```
 
 The build uses release settings plus full debug info and `-C force-frame-pointers=yes`, set through environment
-overrides so older refs build the same way. Stacks are walked with frame pointers (`--callgraph fp`). Rust's
+overrides so older refs build the same way, with the Rust version from that ref's `.env`, as its CI built it. Stacks are walked with frame pointers (`--callgraph fp`). Rust's
 prebuilt std has no frame pointers, so a few stacks through std are cut short; `--callgraph dwarf` avoids that at
 much larger recordings.
 

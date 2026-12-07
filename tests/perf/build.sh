@@ -18,6 +18,12 @@ if [[ -n "$plant" ]]; then
 fi
 
 cd "$work/src"
+# Each ref with the Rust its CI used, so a release is profiled as it shipped.
+rust_version=$(sed -n 's/^RUST_VERSION=//p' .env)
+if [[ -n "$rust_version" ]]; then
+  rustup toolchain install --profile minimal "$rust_version"
+  export RUSTUP_TOOLCHAIN=$rust_version
+fi
 ./wireguard/build-wireguard-go.sh
 cd nym-vpn-core
 export CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off

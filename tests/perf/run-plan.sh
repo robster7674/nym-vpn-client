@@ -17,7 +17,7 @@ status=0
 declare -A previous_of=()
 roots=()
 
-while read -r ref label extra; do
+while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without a newline
   [[ -z "$ref" || "$ref" == \#* ]] && continue
   safe_ref=${ref//\//_}
   root="$results/$safe_ref"
@@ -36,7 +36,7 @@ while read -r ref label extra; do
     continue
   fi
   # shellcheck disable=SC2086 # extra holds the line's own arguments
-  (cd "$here" && NYM_PERF_COMMIT=$(cat "$bin/COMMIT") python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
+  (cd "$here" && python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
     "${compare[@]}" "${upload[@]}" "${common[@]}" $extra < /dev/null) || status=1
   if [[ "$label" == clean ]]; then
     previous_of[$root]=$previous

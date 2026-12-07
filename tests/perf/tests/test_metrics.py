@@ -42,6 +42,10 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(m["ping_loss_pct"], 25.0)
         self.assertEqual(m["rtt_ms_p50"], 110.0)
 
+    def test_ping_percentiles_stay_within_observed(self):
+        out = "icmp_seq=1 ttl=57 time=10 ms\nicmp_seq=2 ttl=57 time=20 ms\n2 packets transmitted, 2 received, 0% packet loss\n"
+        self.assertLessEqual(parse_ping(out)["rtt_ms_p95"], 20)
+
     def test_iperf(self):
         report = json.dumps({"end": {"sum_received": {"bits_per_second": 12_500_000}, "sum_sent": {"retransmits": 4}}})
         self.assertEqual(parse_iperf(report), {"mbps": 12.5, "retransmits": 4})

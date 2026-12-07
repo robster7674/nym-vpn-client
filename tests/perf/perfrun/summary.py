@@ -35,6 +35,10 @@ def compare(previous: dict, current: dict) -> list[dict]:
     """Per scenario and metric: the change in median, and whether it is outside both weeks' spread (and the floors above).
     From a median of 0 there is no percentage: any change is flagged, with change_pct None."""
     rows = []
+    # A scenario that had results before and has none now (every repeat failed) is the worst case: say so.
+    for scenario in sorted(set(previous) - set(current)):
+        rows.append({"scenario": scenario, "metric": "(all)", "before": "results", "after": "none", "change_pct": None,
+                     "noise_pct": None, "flag": "missing"})
     for scenario in sorted(current):
         for metric, now in sorted(current[scenario].items()):
             before = previous.get(scenario, {}).get(metric)
@@ -62,6 +66,7 @@ def compare(previous: dict, current: dict) -> list[dict]:
 def markdown(rows: list[dict]) -> str:
     lines = ["| Scenario | Metric | Before | Now | Change | Noise | |", "|---|---|---|---|---|---|---|"]
     for r in rows:
-        change = f"{r['change_pct']:+}%" if r["change_pct"] is not None else "from 0"
-        lines.append(f"| {r['scenario']} | {r['metric']} | {r['before']} | {r['after']} | {change} | ±{r['noise_pct']}% | {r['flag']} |")
+        change = f"{r['change_pct']:+}%" if r["change_pct"] is not None else ("from 0" if r["flag"] != "missing" else "")
+        noise = f"±{r['noise_pct']}%" if r["noise_pct"] is not None else ""
+        lines.append(f"| {r['scenario']} | {r['metric']} | {r['before']} | {r['after']} | {change} | {noise} | {r['flag']} |")
     return "\n".join(lines) + "\n"

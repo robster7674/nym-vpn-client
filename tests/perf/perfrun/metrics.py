@@ -75,7 +75,7 @@ def parse_ping(output: str) -> dict:
         out["ping_loss_pct"] = float(loss.group(1))
     values = sorted(rtts.values())
     if len(values) >= 2:
-        q = statistics.quantiles(values, n=100)
+        q = statistics.quantiles(values, n=100, method="inclusive")  # within the observed range, also for few replies
         out.update(rtt_ms_p50=round(q[49], 2), rtt_ms_p95=round(q[94], 2), rtt_ms_jitter=round(statistics.pstdev(values), 2))
     return out
 

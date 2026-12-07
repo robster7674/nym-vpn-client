@@ -275,6 +275,8 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
             except subprocess.TimeoutExpired:
                 log.error("account set timed out")
         for name in names:
+            if daemon.proc.poll() is not None:
+                break  # the daemon could not be restarted: what has been recorded is kept
             fn, mode, default = SCENARIOS[name]
             for i in range(1, (repeats or default) + 1):
                 run = Run(cfg, daemon, name, i)
@@ -288,13 +290,18 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
                     log.error("%s #%d failed: %s", name, i, exc)
                     run.metrics["failed"] = str(exc)
                     if daemon.proc.poll() is not None:
-                        daemon.start()
+                        try:
+                            daemon.start()
+                        except Exception as restart:
+                            log.error("nym-vpnd did not restart, stopping the run here: %s", restart)
                 try:
                     records.append(run.finish())
                 except Exception as exc:
                     log.error("%s #%d: processing the recordings failed: %s", name, i, exc)
                     failed = "; ".join(filter(None, [run.metrics.get("failed"), f"processing: {exc}"]))
                     records.append({"scenario": name, "repeat": i, "metrics": {**run.metrics, "failed": failed}, "recordings": {}})
+                if daemon.proc.poll() is not None:
+                    break
     finally:
         daemon.close()
     return records

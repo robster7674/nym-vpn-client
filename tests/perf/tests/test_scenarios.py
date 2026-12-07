@@ -42,6 +42,25 @@ class RunScenariosTest(unittest.TestCase):
         self.assertIn("processing: perf script failed", records[0]["metrics"]["failed"])
         self.assertIn("not iperf3 JSON", records[0]["metrics"]["failed"])  # the scenario's own error is kept too
 
+    def test_daemon_that_does_not_restart_ends_the_run_with_records_kept(self):
+        class Dying(FakeDaemon):
+            def start(self):
+                if self.proc.poll.return_value is not None:
+                    raise RuntimeError("nym-vpnd exited with 1")
+
+        def crash(run, mode):
+            run.daemon.proc.poll.return_value = 1
+            raise RuntimeError("tunnel error")
+
+        def never(run, mode):
+            raise AssertionError("ran after the daemon was gone")
+
+        table = {"a": (crash, "mixnet", 2), "b": (never, "mixnet", 1)}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(scenarios, "Daemon", Dying), \
+                mock.patch.dict(scenarios.SCENARIOS, table, clear=True), mock.patch.object(scenarios.Run, "finish", return_value={"repeat": 1}):
+            records = run_scenarios(Config(bin_dir=Path(d), out=Path(d)), ["a", "b"], None)
+        self.assertEqual(len(records), 1)
+
     def test_account_timeout_does_not_log_the_mnemonic(self):
         class Hanging(FakeDaemon):
             def vpnc(self, *args, **kwargs):

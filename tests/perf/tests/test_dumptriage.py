@@ -43,7 +43,7 @@ class UploadFlowTest(unittest.TestCase):
             d.mkdir(parents=True, exist_ok=True)
             (d / "oncpu.perf-script.txt").write_text("# header\n")
         with mock.patch.object(cli, "Client", return_value=client), mock.patch.object(cli.capture, "perf_version", return_value="perf 6.8"), \
-                mock.patch.dict("os.environ", {"DUMPTRIAGE_API_KEY": "k", "NYM_PERF_COMMIT": "abc"}):
+                mock.patch.dict("os.environ", {"DUMPTRIAGE_API_KEY": "k", "NYM_PERF_HARNESS_COMMIT": "abc"}):
             cli.upload(out, records, label, "nym-perf", compare_to)
         return json.loads((out / "dumptriage.json").read_text()), client
 
@@ -79,7 +79,7 @@ class UploadFlowTest(unittest.TestCase):
                 (out / s / "1").mkdir(parents=True)
                 (out / s / "1" / "oncpu.perf-script.txt").write_text("#\n")
             with mock.patch.object(cli, "Client", return_value=client), mock.patch.object(cli.capture, "perf_version", return_value="p"), \
-                    mock.patch.dict("os.environ", {"DUMPTRIAGE_API_KEY": "k", "NYM_PERF_COMMIT": "abc"}):
+                    mock.patch.dict("os.environ", {"DUMPTRIAGE_API_KEY": "k", "NYM_PERF_HARNESS_COMMIT": "abc"}):
                 cli.upload(out, [record("a", 1), record("b", 1)], "clean", "nym-perf", None)
             done = json.loads((out / "dumptriage.json").read_text())
             self.assertEqual(done["weekly"], {"b": "t2"})

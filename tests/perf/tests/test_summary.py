@@ -40,6 +40,12 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual((row["metric"], row["change_pct"], row["flag"]), ("churn_failures", None, "worse"))
         self.assertIn("from 0", markdown([row]))
 
+    def test_scenario_without_results_is_flagged_missing(self):
+        prev = {"gone": {"connect_s": {"median": 3.0, "spread_pct": 5, "n": 5}}}
+        [row] = compare(prev, {})
+        self.assertEqual((row["scenario"], row["flag"]), ("gone", "missing"))
+        self.assertIn("| gone | (all) | results | none |  |  | missing |", markdown([row]))
+
     def test_state_metrics_are_not_compared(self):
         prev = {"c": {"fds_start": {"median": 10, "spread_pct": 0, "n": 5}, "fds_growth": {"median": 0, "spread_pct": 0, "n": 5}}}
         cur = {"c": {"fds_start": {"median": 40, "spread_pct": 0, "n": 5}, "fds_growth": {"median": 3, "spread_pct": 0, "n": 5}}}

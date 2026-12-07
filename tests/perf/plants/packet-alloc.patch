@@ -1,14 +1,14 @@
-diff --git a/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/processor.rs b/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/processor.rs
-index 01dbf28a5..f6cef282e 100644
---- a/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/processor.rs
-+++ b/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/processor.rs
-@@ -303,6 +303,9 @@ fn bundle_packet(
-     packet_bundler: &mut MultiIpPacketCodec,
- ) -> Result<Option<Bytes>, MixnetError> {
-     let mut bundled_packets = BytesMut::new();
-+    // perf plant: packet-alloc
-+    let scratch = std::hint::black_box(vec![0u8; 64 * 1024]);
-+    std::hint::black_box(scratch.iter().map(|b| *b as u64).sum::<u64>());
-     packet_bundler
-         .encode(packet, &mut bundled_packets)
-         .map_err(MixnetError::BundlePacket)?;
+diff --git a/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/mixnet_listener.rs b/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/mixnet_listener.rs
+index 8d3700c96..65febd851 100644
+--- a/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/mixnet_listener.rs
++++ b/nym-vpn-core/crates/nym-vpn-lib/src/mixnet/mixnet_listener.rs
+@@ -74,6 +74,9 @@ impl MixnetListener {
+                         match self.ipr_listener.handle_reconstructed_message(reconstructed_message).await {
+                             Ok(Some(MixnetMessageOutcome::IpPackets(packets))) => {
+                                 for packet in packets {
++                                    // perf plant: packet-alloc
++                                    let scratch = std::hint::black_box(vec![0u8; 64 * 1024]);
++                                    std::hint::black_box(scratch.iter().map(|b| *b as u64).sum::<u64>());
+                                     // Consider not including packets that are ICMP ping replies to our beacon
+                                     // in the responses. We are defensive here just in case we incorrectly
+                                     // label real packets as ping replies to our beacon.

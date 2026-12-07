@@ -32,7 +32,8 @@ finish() {
 }
 trap finish EXIT
 
-# Toolchains, once. Versions come from the repo's .env so the build matches CI.
+# Packages and the repo, once. Toolchain versions follow the repo's .env at every boot (below), and build.sh installs
+# each ref's own Rust.
 if [[ ! -e $HOME_DIR/.provisioned ]]; then
   apt-get update
   apt-get install -y build-essential git curl jq iperf3 protobuf-compiler pkg-config \
@@ -40,14 +41,12 @@ if [[ ! -e $HOME_DIR/.provisioned ]]; then
   mkdir -p $HOME_DIR
   git clone -q https://github.com/robster7674/nym-vpn-client.git $REPO
   git -C $REPO remote add upstream https://github.com/nymtech/nym-vpn-client.git
-  eval "$(grep -E '^(RUST_VERSION|GOLANG_VERSION)=' $REPO/.env)"
-  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
-  curl -sSfL "https://go.dev/dl/go${GOLANG_VERSION}.linux-$(dpkg --print-architecture).tar.gz" | tar -xz -C /usr/local
-  cargo install --locked inferno@0.12.8
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
   touch $HOME_DIR/.provisioned
 fi
-# perf is per kernel, and unattended upgrades bring new kernels between weekly boots.
-apt-get install -y "linux-tools-$(uname -r)"
+# perf is per kernel, and unattended upgrades bring new kernels between weekly boots. A failure here is logged, not
+# fatal: the run then fails visibly, with its log in the bucket.
+{ apt-get update -q && apt-get install -y "linux-tools-$(uname -r)"; } || echo "WARNING: no perf for kernel $(uname -r)"
 # Kernel frames named, and perf allowed for root without restrictions.
 sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
 
@@ -55,11 +54,19 @@ git -C $REPO fetch -q origin
 git -C $REPO fetch -q --tags upstream
 git -C $REPO checkout -q --detach origin/develop  # the harness itself always runs from develop
 
+eval "$(grep -E '^(RUST_VERSION|GOLANG_VERSION)=' $REPO/.env)"
+rustup toolchain install --profile minimal "$RUST_VERSION" && rustup default "$RUST_VERSION"
+if [[ "$(head -1 /usr/local/go/VERSION 2>/dev/null)" != "go$GOLANG_VERSION" ]]; then
+  rm -rf /usr/local/go
+  curl -sSfL "https://go.dev/dl/go${GOLANG_VERSION}.linux-$(dpkg --print-architecture).tar.gz" | tar -xz -C /usr/local
+fi
+command -v inferno-flamegraph >/dev/null || cargo install --locked inferno@0.12.8
+
 if [[ "$PLAN" == prepare ]]; then
   out=$HOME_DIR/results/prepare-$(date -u +%Y-%m-%dT%H%M)
   mkdir -p "$out"
   (cd $REPO/tests/perf && python3 -m perfrun self-test --out "$out/self-test")
-  while read -r ref label _; do
+  while read -r ref label _ || [[ -n "$ref" ]]; do
     [[ -z "$ref" || "$ref" == \#* ]] && continue
     plant=""
     [[ "$label" == plant-* ]] && plant=${label#plant-}
@@ -125,6 +132,7 @@ while read -r earlier; do
 done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r)
 
 status=0
+mkdir -p "$results"
 NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
 cp /var/log/nym-perf.log "$results/" || true
