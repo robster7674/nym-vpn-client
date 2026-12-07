@@ -31,7 +31,8 @@ of a connect is nearly empty. The off-CPU flamegraph shows where the wait was.
 ## Controls
 
 - **Same commit:** each scenario runs 5 times on the same build. The spread between repeats is the noise floor;
-  `report.md` flags a change only when it exceeds the noise of both weeks.
+  `report.md` flags a change only when it exceeds the spread of both runs, and at least 5%. For a scenario run fewer
+  than 3 times (idle, churn) the threshold is at least 20%. A change from 0 (failures, loss) is always flagged.
 - **Planted regressions** (`plants/*.patch`, applied at build time and never committed):
   - `connect-sleep` adds 1.5 s of waiting to the connect path.
   - `packet-alloc` adds a 64 KiB allocation per mixnet packet.
@@ -74,7 +75,7 @@ project owner's go-ahead.
 - a bucket
 - a runner service account
 - the perf VM (c3-standard-4)
-- an iperf3 server VM (e2-small, authenticated clients only, powers itself off after four hours)
+- an iperf3 server VM (e2-small, authenticated clients only, stopped by the perf VM when the run ends, powers itself off after 24 hours at the latest)
 - a firewall rule for iperf3, which has to be open to the internet because test traffic arrives from Nym exit gateways
 - a Cloud Scheduler job that starts both VMs on Mondays at 03:00 UTC
 
@@ -82,7 +83,7 @@ project owner's go-ahead.
 
 1. Installs the toolchains (once).
 2. Reads the secrets.
-3. Runs the plan named in the `nym-perf-plan` metadata, comparing with the last results in the bucket.
+3. Runs the plan named in the `nym-perf-plan` metadata, comparing with the newest earlier results in the bucket that have a clean run.
 4. Copies the results to the bucket and powers the VM off.
 
 With `nym-perf-plan=prepare`, it runs the self-test and builds every line of `plans/trial.txt` without connecting, so

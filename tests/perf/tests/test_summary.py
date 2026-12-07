@@ -26,7 +26,26 @@ class SummaryTest(unittest.TestCase):
 
     def test_markdown(self):
         rows = compare({"c": {"x": {"median": 1.0, "spread_pct": 0}}}, {"c": {"x": {"median": 2.0, "spread_pct": 0}}})
-        self.assertIn("| c | x | 1.0 | 2.0 | +100.0% | ±0% |", markdown(rows))
+        self.assertIn("| c | x | 1.0 | 2.0 | +100.0% | ±5.0% | worse |", markdown(rows))
+
+    def test_per_mbyte_cpu_rising_is_worse(self):
+        prev = {"t": {"cpu_ms_per_mbyte": {"median": 10.0, "spread_pct": 4.0, "n": 5}}}
+        cur = {"t": {"cpu_ms_per_mbyte": {"median": 13.0, "spread_pct": 4.0, "n": 5}}}
+        self.assertEqual(compare(prev, cur)[0]["flag"], "worse")
+
+    def test_change_from_zero_is_flagged(self):
+        prev = {"c": {"churn_failures": {"median": 0, "spread_pct": None, "n": 1}, "ping_loss_pct": {"median": 0, "spread_pct": None, "n": 5}}}
+        cur = {"c": {"churn_failures": {"median": 10, "spread_pct": None, "n": 1}, "ping_loss_pct": {"median": 0, "spread_pct": None, "n": 5}}}
+        [row] = compare(prev, cur)
+        self.assertEqual((row["metric"], row["change_pct"], row["flag"]), ("churn_failures", None, "worse"))
+        self.assertIn("from 0", markdown([row]))
+
+    def test_single_repeat_needs_a_bigger_change(self):
+        prev = {"i": {"cpu_s": {"median": 12.40, "spread_pct": 0.0, "n": 1}}}
+        small = {"i": {"cpu_s": {"median": 13.0, "spread_pct": 0.0, "n": 1}}}
+        big = {"i": {"cpu_s": {"median": 16.0, "spread_pct": 0.0, "n": 1}}}
+        self.assertEqual(compare(prev, small)[0]["flag"], "")
+        self.assertEqual(compare(prev, big)[0]["flag"], "worse")
 
 
 if __name__ == "__main__":

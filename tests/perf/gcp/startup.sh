@@ -18,11 +18,17 @@ secret() { gcloud secrets versions access latest --secret "$1" 2>/dev/null || tr
 BUCKET=$(meta nym-perf-bucket)
 PLAN=$(meta nym-perf-plan)
 IPERF_SERVER=$(meta nym-perf-iperf-server)
+IPERF_INSTANCE=$(meta nym-perf-iperf-instance)
+ZONE=$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/zone | sed 's|.*/||')
 HOME_DIR=/opt/nym-perf
 REPO=$HOME_DIR/src
 export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:/usr/local/go/bin:$PATH
 
 finish() {
+  # The iperf3 server lives as long as the run; its own 24 h cap is only a safety net.
+  if [[ -n "$IPERF_INSTANCE" ]]; then
+    gcloud compute instances stop "$IPERF_INSTANCE" --zone "$ZONE" --async || true
+  fi
   [[ -e /etc/nym-perf/keep-running ]] || shutdown -h +2 "nym-perf run finished"
 }
 trap finish EXIT
@@ -60,7 +66,7 @@ if [[ "$PLAN" == prepare ]]; then
       && echo "built $ref $label" || echo "BUILD FAILED $ref $label"
   done < $REPO/tests/perf/plans/trial.txt
   cp /var/log/nym-perf.log "$out/"
-  gcloud storage rsync -r -x '.*/bin-.*' "$out" "$BUCKET/prepare/$(basename "$out")"
+  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*' "$out" "$BUCKET/prepare/$(basename "$out")"
   exit 0
 fi
 
@@ -87,17 +93,20 @@ if [[ -n "$IPERF_SERVER" ]]; then
   fi
 fi
 
-# The last finished run, for this week's report to compare with.
+# The newest earlier run with a clean result, for this run's report to compare with: only its summaries and folded
+# stacks are fetched, the recordings and binaries stay in the bucket.
 stamp=$(date -u +%Y-%m-%dT%H%M)
 results=$HOME_DIR/results/$stamp
 previous=""
-last=$(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort | tail -1 || true)
-if [[ -n "$last" ]]; then
-  mkdir -p $HOME_DIR/previous
-  # Summaries and folded stacks only: the recordings stay in the bucket.
-  gcloud storage rsync -r -x '.*\.(data|txt|svg)$' "$last" $HOME_DIR/previous
-  previous=$(find $HOME_DIR/previous -mindepth 2 -maxdepth 2 -type d -name clean -printf '%h\n' | sort | tail -1)
-fi
+rm -rf $HOME_DIR/previous
+while read -r earlier; do
+  [[ -z "$earlier" ]] && continue
+  dest=$HOME_DIR/previous/$(basename "$earlier")
+  mkdir -p "$dest"
+  gcloud storage rsync -r -x '^(?!.*(summary\.json|\.folded)$).*' "$earlier" "$dest"
+  previous=$(find "$dest" -mindepth 3 -maxdepth 3 -path '*/clean/summary.json' -printf '%h\n' | sed 's|/clean$||' | sort | tail -1)
+  [[ -n "$previous" ]] && break
+done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r)
 
 status=0
 NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \

@@ -86,7 +86,10 @@ class Daemon:
         return time.monotonic() - began
 
     def disconnect(self) -> None:
-        self.vpnc("disconnect", "--wait", timeout=60)
+        # Also after a failed or timed-out connect, so the next run starts disconnected; its own failure is logged only.
+        result = self.vpnc("disconnect", "--wait", timeout=60, check=False)
+        if result.returncode:
+            log.warning("disconnect failed: %s", result.stderr.strip())
 
 
 class Run:
@@ -98,13 +101,16 @@ class Run:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.metrics: dict = {}
         self.recordings: dict[str, capture.Recording] = {}
+        self.pid: int | None = None  # the daemon recorded, which a restart after a failure replaces
 
     def oncpu(self, freq: int | None = None) -> capture.Recording:
+        self.pid = self.daemon.pid
         rec = capture.Recording(self.dir / "oncpu.data", capture.oncpu_args(self.daemon.pid, freq or self.cfg.freq, self.cfg.callgraph))
         self.recordings["oncpu"] = rec
         return rec
 
     def offcpu(self) -> capture.Recording:
+        self.pid = self.daemon.pid
         rec = capture.Recording(self.dir / "offcpu.data", capture.offcpu_args())
         self.recordings["offcpu"] = rec
         return rec
@@ -124,7 +130,7 @@ class Run:
         if "offcpu" in self.recordings and (self.dir / "offcpu.data").exists():
             script = capture.perf_script(self.dir / "offcpu.data", self.dir / "offcpu.perf-script.txt", capture.OFFCPU_SCRIPT_FIELDS)
             folded = self.dir / "offcpu.folded"
-            folded.write_text(offcpu.format_folded(offcpu.fold_offcpu(script.read_text(errors="replace"), self.daemon.pid)))
+            folded.write_text(offcpu.format_folded(offcpu.fold_offcpu(script.read_text(errors="replace"), self.pid)))
             capture.flamegraph(folded, self.dir / "offcpu.svg", f"{title}: off CPU", countname="us", colors="io")
             script.unlink()  # system-wide and large; offcpu.data stays for a re-run
         recs = {
@@ -139,19 +145,23 @@ class Run:
 def _connect_cold(run: Run, mode: str) -> None:
     run.daemon.set_mode(mode)
     run.daemon.restart()
-    with run.oncpu(), run.offcpu():
-        run.measure(lambda: run.metrics.update(connect_s=round(run.daemon.connect(), 3)))
-    run.daemon.disconnect()
+    try:
+        with run.oncpu(), run.offcpu():
+            run.measure(lambda: run.metrics.update(connect_s=round(run.daemon.connect(), 3)))
+    finally:
+        run.daemon.disconnect()
 
 
 def _connect_warm(run: Run, mode: str) -> None:
     run.daemon.set_mode(mode)
     # Warm: the daemon has connected once already, with this mode.
-    run.daemon.connect()
-    run.daemon.disconnect()
-    with run.oncpu(), run.offcpu():
-        run.measure(lambda: run.metrics.update(connect_s=round(run.daemon.connect(), 3)))
-    run.daemon.disconnect()
+    try:
+        run.daemon.connect()
+        run.daemon.disconnect()
+        with run.oncpu(), run.offcpu():
+            run.measure(lambda: run.metrics.update(connect_s=round(run.daemon.connect(), 3)))
+    finally:
+        run.daemon.disconnect()
 
 
 def _throughput(run: Run, mode: str) -> None:
@@ -264,12 +274,17 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
                 except Skip as exc:
                     log.warning("%s skipped: %s", name, exc)
                     break
-                except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+                except Exception as exc:  # one failed repeat must not cost the rest of the plan
                     log.error("%s #%d failed: %s", name, i, exc)
                     run.metrics["failed"] = str(exc)
                     if daemon.proc.poll() is not None:
                         daemon.start()
-                records.append(run.finish())
+                try:
+                    records.append(run.finish())
+                except Exception as exc:
+                    log.error("%s #%d: processing the recordings failed: %s", name, i, exc)
+                    failed = "; ".join(filter(None, [run.metrics.get("failed"), f"processing: {exc}"]))
+                    records.append({"scenario": name, "repeat": i, "metrics": {**run.metrics, "failed": failed}, "recordings": {}})
     finally:
         daemon.stop()
     return records

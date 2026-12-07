@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Startup script of the iperf3 server VM. It must be reachable from the internet, because the test traffic arrives from
-# Nym exit gateways, so it takes authenticated clients only and powers itself off after four hours.
+# Nym exit gateways, so it takes authenticated clients only. The perf VM stops it when its run ends; it powers itself
+# off after 24 hours in case that never happens.
 set -euo pipefail
 secret() { gcloud secrets versions access latest --secret "$1"; }
 
@@ -11,5 +12,5 @@ secret nym-perf-iperf-private-key > /etc/iperf3/private.pem
 printf 'nym-perf,%s\n' "$(printf '{nym-perf}%s' "$(secret nym-perf-iperf-password)" | sha256sum | cut -d' ' -f1)" > /etc/iperf3/users.csv
 chmod 600 /etc/iperf3/*
 
-shutdown -h +240 "iperf3 server: four hours are up"
+shutdown -h +1440 "iperf3 server: 24 hours are up"
 iperf3 -s --rsa-private-key-path /etc/iperf3/private.pem --authorized-users-path /etc/iperf3/users.csv

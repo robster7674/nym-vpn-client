@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Creates the weekly perf setup in a GCP project: a bucket, a runner service account, the perf VM, the iperf3 server VM,
-# a firewall rule for iperf3 and a Cloud Scheduler job that starts both VMs every Monday at 03:00 UTC. Everything is
+# a firewall rule for iperf3 and Cloud Scheduler jobs that start both VMs every Monday at 03:00 UTC; the perf VM stops
+# the iperf3 VM when its run ends. Everything is
 # labelled purpose=nym-perf. This spends money: run it only with the project owner's go-ahead.
 #
 #   PROJECT=... ZONE=europe-west4-a gcp/provision.sh
@@ -47,12 +48,13 @@ g compute instances create nym-perf-iperf --zone "$ZONE" --machine-type e2-small
   --metadata-from-file startup-script="$here/iperf-startup.sh"
 g compute firewall-rules create nym-perf-iperf --allow tcp:5201 --target-tags nym-perf-iperf \
   --source-ranges 0.0.0.0/0 --description "iperf3 for nym perf runs: traffic arrives from Nym exit gateways"
+g compute instances add-iam-policy-binding nym-perf-iperf --zone "$ZONE" --member "serviceAccount:$SA" --role roles/compute.instanceAdmin.v1
 IPERF_IP=$(g compute instances describe nym-perf-iperf --zone "$ZONE" --format 'value(networkInterfaces[0].accessConfigs[0].natIP)')
 
 g compute instances create nym-perf --zone "$ZONE" --machine-type c3-standard-4 --labels "$LABELS" \
   --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud --boot-disk-size 200GB --boot-disk-type pd-balanced \
   --service-account "$SA" --scopes cloud-platform \
-  --metadata nym-perf-bucket="$BUCKET",nym-perf-iperf-server="$IPERF_IP",nym-perf-plan=prepare \
+  --metadata nym-perf-bucket="$BUCKET",nym-perf-iperf-server="$IPERF_IP",nym-perf-iperf-instance=nym-perf-iperf,nym-perf-plan=prepare \
   --metadata-from-file startup-script="$here/startup.sh"
 
 for vm in nym-perf nym-perf-iperf; do

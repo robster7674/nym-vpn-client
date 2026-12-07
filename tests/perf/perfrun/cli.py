@@ -169,9 +169,9 @@ def cmd_report(args) -> int:
 
     if args.previous and (args.previous / "clean" / "summary.json").exists():
         prev = json.loads((args.previous / "clean" / "summary.json").read_text())
-        parts += ["## This week against last week\n", summary.markdown(summary.compare(prev, clean))]
+        parts += [f"## Against {args.previous.parent.name} {args.previous.name}\n", summary.markdown(summary.compare(prev, clean))]
         for scenario in clean:
-            _diff(args.previous / "clean", cur / "clean", scenario, "vs-last-week", "red is more than last week")
+            _diff(args.previous / "clean", cur / "clean", scenario, "vs-previous", "red is more than the previous run")
     else:
         parts.append("No previous week to compare with.\n")
 

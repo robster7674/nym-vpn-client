@@ -3,8 +3,12 @@
 The spread between identical repeats is the noise floor: a change smaller than it is not a regression."""
 import statistics
 
-# Metrics where a higher value is worse; the rest (mbps) are better higher.
-HIGHER_IS_WORSE = {"wall_s", "cpu_s", "cpu_pct", "rss_kib_growth", "fds_end", "threads_end", "connect_s", "rtt_ms_p50", "rtt_ms_p95"}
+# Higher is better only for these; for every other metric (times, CPU, memory, loss, failures) higher is worse.
+HIGHER_IS_BETTER = {"mbps"}
+# A floor under the noise: below it a change is not flagged even when the repeats happened to agree closely.
+MIN_NOISE_PCT = 5.0
+# One or two repeats say little about noise, so a scenario run that few times needs a bigger change to be flagged.
+FEW_REPEATS, FEW_REPEATS_NOISE_PCT = 3, 20.0
 
 
 def summarise(runs: list[dict]) -> dict:
@@ -26,30 +30,36 @@ def summarise(runs: list[dict]) -> dict:
 
 
 def compare(previous: dict, current: dict) -> list[dict]:
-    """Per scenario and metric: the change in median, and whether it is outside both weeks' spread."""
+    """Per scenario and metric: the change in median, and whether it is outside both weeks' spread (and the floors above).
+    From a median of 0 there is no percentage: any change is flagged, with change_pct None."""
     rows = []
     for scenario in sorted(current):
         for metric, now in sorted(current[scenario].items()):
             before = previous.get(scenario, {}).get(metric)
-            if not before or not before["median"]:
+            if not before or (before["median"] == 0 and now["median"] == 0):
                 continue
-            change = (now["median"] - before["median"]) / abs(before["median"]) * 100
-            noise = max(before["spread_pct"] or 0, now["spread_pct"] or 0)
-            worse = change > 0 if metric in HIGHER_IS_WORSE else change < 0
+            noise = max(before["spread_pct"] or 0, now["spread_pct"] or 0, MIN_NOISE_PCT)
+            if min(before.get("n", FEW_REPEATS), now.get("n", FEW_REPEATS)) < FEW_REPEATS:
+                noise = max(noise, FEW_REPEATS_NOISE_PCT)
+            diff = now["median"] - before["median"]
+            change = diff / abs(before["median"]) * 100 if before["median"] else None
+            significant = change is None or abs(change) > noise
+            worse = diff < 0 if metric in HIGHER_IS_BETTER else diff > 0
             rows.append({
                 "scenario": scenario,
                 "metric": metric,
                 "before": before["median"],
                 "after": now["median"],
-                "change_pct": round(change, 1),
+                "change_pct": round(change, 1) if change is not None else None,
                 "noise_pct": noise,
-                "flag": "worse" if worse and abs(change) > noise else ("better" if abs(change) > noise else ""),
+                "flag": ("worse" if worse else "better") if significant and diff else "",
             })
     return rows
 
 
 def markdown(rows: list[dict]) -> str:
-    lines = ["| Scenario | Metric | Last week | This week | Change | Noise | |", "|---|---|---|---|---|---|---|"]
+    lines = ["| Scenario | Metric | Before | Now | Change | Noise | |", "|---|---|---|---|---|---|---|"]
     for r in rows:
-        lines.append(f"| {r['scenario']} | {r['metric']} | {r['before']} | {r['after']} | {r['change_pct']:+}% | ±{r['noise_pct']}% | {r['flag']} |")
+        change = f"{r['change_pct']:+}%" if r["change_pct"] is not None else "from 0"
+        lines.append(f"| {r['scenario']} | {r['metric']} | {r['before']} | {r['after']} | {change} | ±{r['noise_pct']}% | {r['flag']} |")
     return "\n".join(lines) + "\n"
