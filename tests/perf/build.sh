@@ -36,7 +36,8 @@ if [[ -n "$go_version" && "$(go env GOVERSION 2>/dev/null)" != "go$go_version" ]
 fi
 ./wireguard/build-wireguard-go.sh
 cd nym-vpn-core
-export CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off
+# line-tables-only, as releases ship: enough for named, inlined frames. Full debuginfo with fat LTO took rustc past 15 GB.
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off
 export RUSTFLAGS="${RUSTFLAGS:-} -C force-frame-pointers=yes"
 # Shared between builds: each ref is a fresh checkout, so its own crates rebuild, but dependencies built with the same
 # toolchain are reused. Cleared when the disk runs low, since every toolchain leaves its own artifacts.

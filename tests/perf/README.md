@@ -57,10 +57,11 @@ sudo ./run-plan.sh ../.. plans/smoke.txt /tmp/results              # several bui
 python3 -m unittest discover -s tests -t .                         # the harness's own tests
 ```
 
-The build uses release settings plus full debug info and `-C force-frame-pointers=yes`, set through environment
+The build uses release settings (fat LTO, line-tables-only debug info, as shipped) without stripping, and `-C force-frame-pointers=yes`, set through environment
 overrides so older refs build the same way, with the Rust version from that ref's `.env`, as its CI built it. Stacks are walked with frame pointers (`--callgraph fp`). Rust's
 prebuilt std has no frame pointers, so a few stacks through std are cut short; `--callgraph dwarf` avoids that at
 much larger recordings.
+On-CPU samples use the `cpu-clock` timer: cloud VMs have no PMU for perf's default `cycles` event.
 
 ## Run plans
 
@@ -79,7 +80,8 @@ Its header lists what the owner sets up first: APIs, the VM service account and 
 all labelled `purpose=nym-perf`:
 
 - a bucket (90-day lifecycle)
-- the perf VM: n2-standard-4 with a 60 GB standard disk, small because a stopped VM costs only its disk
+- the perf VM: n2-standard-4 with a 60 GB standard disk, small because a stopped VM costs only its disk; startup adds an 8 GB swap file, since linking with fat LTO
+  peaks near the VM's 16 GB
 - an iperf3 server VM (e2-small, authenticated clients only). The perf VM starts it for each run, looks up its address
   (which changes at every start) and stops it at the end; it powers itself off after 48 hours at the latest.
 - a firewall rule for iperf3, which has to be open to the internet because test traffic arrives from Nym exit gateways

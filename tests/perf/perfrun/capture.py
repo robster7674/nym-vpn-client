@@ -22,7 +22,8 @@ def perf_version() -> str:
 
 
 def oncpu_args(pid: int, freq: int, callgraph: str) -> list[str]:
-    return ["-F", str(freq), "--call-graph", callgraph, "-p", str(pid)]
+    # cpu-clock, not perf's default cycles: cloud VMs (GCE among them) have no PMU, and the timer works everywhere.
+    return ["-e", "cpu-clock", "-F", str(freq), "--call-graph", callgraph, "-p", str(pid)]
 
 
 def offcpu_args() -> list[str]:
