@@ -31,31 +31,45 @@ BUCKET=gs://$PROJECT-nym-perf
 LABELS=purpose=nym-perf
 here=$(dirname "$(realpath "$0")")
 g() { gcloud --project "$PROJECT" "$@"; }
+# Each step is skipped when what it creates exists, so a run that stopped halfway can be repeated.
+have() { g "$@" >/dev/null 2>&1; }
 
-g storage buckets create "$BUCKET" --location "$REGION" --uniform-bucket-level-access --default-storage-class STANDARD
+have storage buckets describe "$BUCKET" ||
+  g storage buckets create "$BUCKET" --location "$REGION" --uniform-bucket-level-access --default-storage-class STANDARD
 g storage buckets update "$BUCKET" --update-labels "$LABELS"
-# Recordings and binaries with symbols are the bulk; keep 90 days of them.
-g storage buckets update "$BUCKET" --lifecycle-file <(echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":90}}]}')
+# Recordings and binaries with symbols are the bulk; keep 90 days of them. A real file: gcloud cannot read a <(...) pipe.
+lifecycle=$(mktemp)
+trap 'rm -f "$lifecycle"' EXIT
+echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":90}}]}' > "$lifecycle"
+g storage buckets update "$BUCKET" --lifecycle-file "$lifecycle"
 
+have compute instances describe nym-perf-iperf --zone "$ZONE" || {
 g compute instances create nym-perf-iperf --zone "$ZONE" --machine-type e2-small --labels "$LABELS" \
   --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud --boot-disk-size 10GB --boot-disk-type pd-standard \
   --tags nym-perf-iperf --service-account "$IPERF_SA" --scopes cloud-platform \
   --metadata-from-file startup-script="$here/iperf-startup.sh"
-g compute instances stop nym-perf-iperf --zone "$ZONE" --async  # the perf VM starts it when it needs it
-g compute firewall-rules create nym-perf-iperf --allow tcp:5201 --target-tags nym-perf-iperf \
+}
+# Also on a re-run: a run that stopped between creating and stopping it would leave it up. The perf VM starts it.
+g compute instances stop nym-perf-iperf --zone "$ZONE" --async
+have compute firewall-rules describe nym-perf-iperf ||
+  g compute firewall-rules create nym-perf-iperf --allow tcp:5201 --target-tags nym-perf-iperf \
   --source-ranges 0.0.0.0/0 --description "iperf3 for nym perf runs: traffic arrives from Nym exit gateways"
 
-g compute instances create nym-perf --zone "$ZONE" --machine-type "$MACHINE" --labels "$LABELS" \
+have compute instances describe nym-perf --zone "$ZONE" ||
+  g compute instances create nym-perf --zone "$ZONE" --machine-type "$MACHINE" --labels "$LABELS" \
   --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
   --boot-disk-size "${DISK_GB}GB" --boot-disk-type pd-standard \
   --service-account "$VM_SA" --scopes cloud-platform \
   --metadata nym-perf-bucket="$BUCKET",nym-perf-iperf-instance=nym-perf-iperf,nym-perf-plan=prepare \
   --metadata-from-file startup-script="$here/startup.sh"
 
+have scheduler jobs describe start-nym-perf --location "$REGION" || {
 g scheduler jobs create http start-nym-perf --location "$REGION" --schedule "0 3 * * 1" --time-zone UTC \
   --uri "https://compute.googleapis.com/compute/v1/projects/$PROJECT/zones/$ZONE/instances/nym-perf/start" --http-method POST \
   --oauth-service-account-email "$VM_SA"
-# Paused until the test account exists; resume it for the weekly runs.
+}
+# Paused until the test account exists; resume it for the weekly runs. Also on a re-run, so a run that stopped before
+# this line cannot leave it active: re-running provision.sh therefore pauses a resumed job again.
 g scheduler jobs pause start-nym-perf --location "$REGION"
 echo "Done. The perf VM boots now with plan \"prepare\" (no account needed) and powers off. Then set metadata"
 echo "nym-perf-plan to smoke.txt or trial.txt and start it, or resume the scheduler job for weekly.txt."
