@@ -33,7 +33,8 @@ class Config:
 
 
 class Daemon:
-    """nym-vpnd run in the foreground as root, the way the systemd unit runs it."""
+    """nym-vpnd run in the foreground as root. `run-with-args` is `run-as-service` on Linux except that it logs to stdout,
+    which goes to nym-vpnd.log in the results; as a service it would log to its own log folder instead."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -55,7 +56,7 @@ class Daemon:
         if self.log is None:
             self.log = (self.cfg.out / "nym-vpnd.log").open("a")
         self.proc = subprocess.Popen(
-            [str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-as-service"], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT
+            [str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-with-args"], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT
         )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -262,8 +263,8 @@ SCENARIOS = {
 def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[dict]:
     daemon = Daemon(cfg)
     records = []
-    daemon.start()
     try:
+        daemon.start()
         mnemonic = os.environ.get("NYM_PERF_MNEMONIC")
         if mnemonic:
             # Already stored is fine: the connect below fails loudly if there is no account at all. Errors are logged

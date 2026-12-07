@@ -35,10 +35,12 @@ while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without
     status=1
     continue
   fi
+  ok=1
   # shellcheck disable=SC2086 # extra holds the line's own arguments
   (cd "$here" && python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
-    "${compare[@]}" "${upload[@]}" "${common[@]}" $extra < /dev/null) || status=1
-  if [[ "$label" == clean ]]; then
+    "${compare[@]}" "${upload[@]}" "${common[@]}" $extra < /dev/null) || { status=1; ok=0; }
+  # A clean run that produced nothing is no one's baseline: the next ref compares with the one before.
+  if [[ "$label" == clean && $ok == 1 && -f "$root/clean/summary.json" ]]; then
     previous_of[$root]=$previous
     roots+=("$root")
     echo "$safe_ref" >> "$results/clean-order.txt"  # plan order, for the next run to find this run's last clean ref

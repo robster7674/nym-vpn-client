@@ -18,11 +18,21 @@ if [[ -n "$plant" ]]; then
 fi
 
 cd "$work/src"
-# Each ref with the Rust its CI used, so a release is profiled as it shipped.
+# Each ref with the Rust and Go its CI used, so a release is profiled as it shipped.
 rust_version=$(sed -n 's/^RUST_VERSION=//p' .env)
 if [[ -n "$rust_version" ]]; then
   rustup toolchain install --profile minimal "$rust_version"
   export RUSTUP_TOOLCHAIN=$rust_version
+fi
+go_version=$(sed -n 's/^GOLANG_VERSION=//p' .env)
+if [[ -n "$go_version" && "$(go env GOVERSION 2>/dev/null)" != "go$go_version" ]]; then
+  goroot="${NYM_PERF_GO_CACHE:-$HOME/.cache/nym-perf-go}/go$go_version"
+  if [[ ! -x "$goroot/bin/go" ]]; then
+    mkdir -p "$goroot"
+    arch=$(uname -m); arch=${arch/x86_64/amd64}; arch=${arch/aarch64/arm64}
+    curl -sSfL "https://go.dev/dl/go$go_version.linux-$arch.tar.gz" | tar -xz -C "$goroot" --strip-components 1
+  fi
+  export PATH="$goroot/bin:$PATH"
 fi
 ./wireguard/build-wireguard-go.sh
 cd nym-vpn-core

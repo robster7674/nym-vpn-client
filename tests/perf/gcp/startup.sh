@@ -99,17 +99,27 @@ if [[ -n "$IPERF_INSTANCE" ]]; then
   gcloud compute instances start "$IPERF_INSTANCE" --zone "$ZONE" || true
   IPERF_SERVER=$(gcloud compute instances describe "$IPERF_INSTANCE" --zone "$ZONE" \
     --format 'value(networkInterfaces[0].accessConfigs[0].natIP)' || true)
+  listening=""
   for _ in $(seq 60); do
-    [[ -n "$IPERF_SERVER" ]] && timeout 2 bash -c "</dev/tcp/$IPERF_SERVER/5201" 2>/dev/null && break
+    if [[ -n "$IPERF_SERVER" ]] && timeout 2 bash -c "</dev/tcp/$IPERF_SERVER/5201" 2>/dev/null; then
+      listening=1
+      break
+    fi
     sleep 5
   done
+  # Throughput scenarios are skipped, not failed, without a server or its credentials (which the server requires).
+  if [[ -z "$listening" ]]; then
+    echo "WARNING: iperf3 on $IPERF_INSTANCE (${IPERF_SERVER:-no address}) is not listening: throughput skipped"
+    IPERF_SERVER=""
+  elif [[ -z "$IPERF3_PASSWORD" ]]; then
+    echo "WARNING: no nym-perf-iperf-password secret: throughput skipped"
+    IPERF_SERVER=""
+  fi
 fi
 if [[ -n "$IPERF_SERVER" ]]; then
-  iperf=(--iperf-server "$IPERF_SERVER")
-  if [[ -n "$IPERF3_PASSWORD" ]]; then
-    secret nym-perf-iperf-public-key > $HOME_DIR/iperf-public.pem
-    iperf+=(--iperf-arg=--username --iperf-arg=nym-perf --iperf-arg=--rsa-public-key-path "--iperf-arg=$HOME_DIR/iperf-public.pem")
-  fi
+  secret nym-perf-iperf-public-key > $HOME_DIR/iperf-public.pem
+  iperf=(--iperf-server "$IPERF_SERVER" --iperf-arg=--username --iperf-arg=nym-perf
+         --iperf-arg=--rsa-public-key-path "--iperf-arg=$HOME_DIR/iperf-public.pem")
 fi
 
 # The newest earlier run with a clean result, for this run's report to compare with: only its summaries and folded
@@ -123,12 +133,14 @@ while read -r earlier; do
   dest=$HOME_DIR/previous/$(basename "$earlier")
   mkdir -p "$dest"
   gcloud storage rsync -r -x '^(?!.*(summary\.json|\.folded|clean-order\.txt)$).*' "$earlier" "$dest"
-  # The last clean ref of that run's plan, which run-plan.sh lists in plan order.
-  last=$(tail -1 "$dest/clean-order.txt" 2>/dev/null || true)
-  if [[ -n "$last" && -f "$dest/$last/clean/summary.json" ]]; then
-    previous=$dest/$last
-    break
-  fi
+  # The last clean ref of that run's plan with a summary; run-plan.sh lists them in plan order.
+  while read -r ref; do
+    if [[ -n "$ref" && -f "$dest/$ref/clean/summary.json" ]]; then
+      previous=$dest/$ref
+      break
+    fi
+  done < <(tac "$dest/clean-order.txt" 2>/dev/null || true)
+  [[ -n "$previous" ]] && break
 done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r)
 
 status=0

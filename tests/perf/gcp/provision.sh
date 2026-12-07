@@ -9,9 +9,9 @@
 #
 # Secrets to create beforehand (gcloud secrets create <name> --data-file=-):
 #   nym-perf-mnemonic                  the test account (required)
-#   nym-perf-iperf-password            iperf3 password for user nym-perf
-#   nym-perf-iperf-private-key         openssl genrsa 2048 (server)
-#   nym-perf-iperf-public-key          openssl rsa -pubout of it (client)
+#   nym-perf-iperf-password            iperf3 password for user nym-perf     } required for the throughput
+#   nym-perf-iperf-private-key         openssl genrsa 2048 (server)          } scenarios; without them they
+#   nym-perf-iperf-public-key          openssl rsa -pubout of it (client)    } are skipped
 #   nym-perf-dumptriage-key            upload-scope key (optional)
 #   nym-perf-dumptriage-compare-key    full-scope key for comparisons (optional)
 set -euo pipefail
@@ -35,6 +35,10 @@ g storage buckets update "$BUCKET" --lifecycle-file <(echo '{"rule":[{"action":{
 g iam service-accounts create nym-perf-runner --display-name "nym perf runner"
 g iam service-accounts create nym-perf-scheduler --display-name "nym perf scheduler"
 g storage buckets add-iam-policy-binding "$BUCKET" --member "serviceAccount:$SA" --role roles/storage.objectAdmin
+# Starting a VM that runs as nym-perf-runner needs actAs on it: the scheduler starts the perf VM, the perf VM the iperf3 VM.
+for who in "$SCHED_SA" "$SA"; do
+  g iam service-accounts add-iam-policy-binding "$SA" --member "serviceAccount:$who" --role roles/iam.serviceAccountUser
+done
 for s in nym-perf-mnemonic nym-perf-iperf-password nym-perf-iperf-private-key nym-perf-iperf-public-key \
          nym-perf-dumptriage-key nym-perf-dumptriage-compare-key; do
   if g secrets describe "$s" >/dev/null 2>&1; then

@@ -19,7 +19,8 @@ log = logging.getLogger("perfrun")
 
 # What each planted regression must move, so the report can say whether it was caught.
 PLANTS = {
-    "connect-sleep": [("connect-warm-mixnet", "connect_s")],
+    # Two-hop as well: mixnet connects vary so much that 1.5 s may not show there, and that miss is worth knowing.
+    "connect-sleep": [("connect-warm-mixnet", "connect_s"), ("connect-warm-two-hop", "connect_s")],
     "packet-alloc": [("throughput-mixnet", "cpu_ms_per_mbyte")],
 }
 
@@ -132,7 +133,10 @@ def cmd_upload(args) -> int:
 
 
 def cmd_compare(args) -> int:
-    left = sum(compare_pending(p, os.environ["DUMPTRIAGE_COMPARE_KEY"]) for p in sorted(args.results.rglob("dumptriage.json")))
+    key = os.environ.get("DUMPTRIAGE_COMPARE_KEY")
+    if not key:
+        sys.exit("set DUMPTRIAGE_COMPARE_KEY to a full-scope DumpTriage key")
+    left = sum(compare_pending(p, key) for p in sorted(args.results.rglob("dumptriage.json")))
     return 1 if left else 0
 
 
@@ -151,7 +155,11 @@ def cmd_run(args) -> int:
         bin_dir=args.bin_dir, out=out, freq=args.freq, callgraph=args.callgraph, iperf_server=args.iperf_server,
         iperf_args=args.iperf_arg, idle_seconds=args.idle_seconds, churn_cycles=args.churn_cycles, ping_target=args.ping_target,
     )
-    records = run_scenarios(cfg, names, args.repeats)
+    try:
+        records = run_scenarios(cfg, names, args.repeats)
+    except RuntimeError as exc:  # nym-vpnd did not come up at all
+        log.error("%s", exc)
+        records = []
     build = {name.lower(): (args.bin_dir / name).read_text().strip() for name in ("COMMIT", "PLANT") if (args.bin_dir / name).exists()}
     (out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
     (out / "runs.json").write_text(json.dumps(records, indent=2) + "\n")
@@ -187,7 +195,7 @@ def cmd_report(args) -> int:
     else:
         parts.append("No previous week to compare with.\n")
 
-    parts.append("\n## Noise between identical repeats (same build)\n")
+    parts.append("\n## Spread between identical repeats (same build)\n")
     parts += ["| Scenario | Metric | Median | Spread |", "|---|---|---|---|"]
     for scenario, metrics in sorted(clean.items()):
         for metric, s in sorted(metrics.items()):
@@ -203,7 +211,7 @@ def cmd_report(args) -> int:
         for scenario, metric in expected:
             row = next((r for r in rows if r["scenario"] == scenario and r["metric"] == metric), None)
             verdict = "caught" if row and row["flag"] == "worse" else "MISSED"
-            change = f"{row['change_pct']:+}% (noise ±{row['noise_pct']}%)" if row else "no data"
+            change = f"{row['change_pct']:+}% (p={row['p']})" if row and row["change_pct"] is not None else "no data"
             parts.append(f"- {plant}: {scenario} {metric} {change}: **{verdict}**")
             _diff(cur / "clean", cur / f"plant-{plant}", scenario, "vs-clean", "red is more than the clean build")
     (cur / "report.md").write_text("\n".join(parts) + "\n")

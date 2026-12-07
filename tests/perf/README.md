@@ -30,11 +30,14 @@ of a connect is nearly empty. The off-CPU flamegraph shows where the wait was.
 
 ## Controls
 
-- **Same commit:** each scenario runs 5 times on the same build. The spread between repeats is the noise floor;
-  `report.md` flags a change only when it exceeds the spread of both runs, and at least 5%. For a scenario run fewer
-  than 3 times (idle, churn) the threshold is at least 20%. A change from 0 (failures, loss) is always flagged.
+- **Same commit:** each scenario runs 5 times on the same build, and `report.md` shows the spread between repeats.
+  A change is flagged when two runs' repeats differ by a Mann-Whitney U test (p < 0.05) and the medians are at least
+  5% apart. That holds up for scenarios whose repeats vary a lot, such as mixnet connects. For a scenario run fewer than
+  3 times (idle, churn) a test says nothing, so the change has to be at least 20%. A change from 0 (failures, loss) is
+  always flagged, and so is a scenario that had results before and has none now.
 - **Planted regressions** (`plants/*.patch`, applied at build time and never committed):
-  - `connect-sleep` adds 1.5 s of waiting to the connect path.
+  - `connect-sleep` adds 1.5 s of waiting to the connect path. It is checked on warm connects in both modes, since
+    mixnet connects may vary too much to show it.
   - `packet-alloc` adds a 64 KiB allocation per packet received from the mixnet (the throughput test downloads).
   `report.md` says whether each was caught. If a patch no longer applies, the build fails loudly: refresh it.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Startup script of the iperf3 server VM. It must be reachable from the internet, because the test traffic arrives from
+# Startup script of the iperf3 server VM. Needs the secrets nym-perf-iperf-private-key and nym-perf-iperf-password. It must be reachable from the internet, because the test traffic arrives from
 # Nym exit gateways, so it takes authenticated clients only. The perf VM stops it when its run ends; it powers itself
 # off after 24 hours in case that never happens.
 set -euo pipefail
