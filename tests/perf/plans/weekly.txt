@@ -1,0 +1,4 @@
+# The steady-state weekly plan: develop, its same-commit control (repeat 2 of each scenario), and both planted regressions.
+origin/develop clean
+origin/develop plant-connect-sleep
+origin/develop plant-packet-alloc

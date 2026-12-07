@@ -1,0 +1,2 @@
+# One short pass over every scenario, to shake out the harness against a real tunnel before a long plan.
+origin/develop clean --repeats 1 --idle-seconds 120 --churn-cycles 5
