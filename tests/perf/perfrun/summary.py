@@ -5,6 +5,8 @@ import statistics
 
 # Higher is better only for these; for every other metric (times, CPU, memory, loss, failures) higher is worse.
 HIGHER_IS_BETTER = {"mbps"}
+# State, not change: what the daemon looked like before or after, which earlier scenarios decide. Summarised, not compared.
+NOT_COMPARED = {"wall_s", "rss_kib_start", "rss_kib_end", "fds_start", "fds_end", "threads_end"}
 # A floor under the noise: below it a change is not flagged even when the repeats happened to agree closely.
 MIN_NOISE_PCT = 5.0
 # One or two repeats say little about noise, so a scenario run that few times needs a bigger change to be flagged.
@@ -36,7 +38,7 @@ def compare(previous: dict, current: dict) -> list[dict]:
     for scenario in sorted(current):
         for metric, now in sorted(current[scenario].items()):
             before = previous.get(scenario, {}).get(metric)
-            if not before or (before["median"] == 0 and now["median"] == 0):
+            if metric in NOT_COMPARED or not before or (before["median"] == 0 and now["median"] == 0):
                 continue
             noise = max(before["spread_pct"] or 0, now["spread_pct"] or 0, MIN_NOISE_PCT)
             if min(before.get("n", FEW_REPEATS), now.get("n", FEW_REPEATS)) < FEW_REPEATS:

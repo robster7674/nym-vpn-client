@@ -18,6 +18,9 @@ class FakeDaemon:
     def stop(self):
         pass
 
+    def close(self):
+        pass
+
     def vpnc(self, *args, **kwargs):
         pass
 
@@ -38,6 +41,16 @@ class RunScenariosTest(unittest.TestCase):
         self.assertEqual(len(records), 3)
         self.assertIn("processing: perf script failed", records[0]["metrics"]["failed"])
         self.assertIn("not iperf3 JSON", records[0]["metrics"]["failed"])  # the scenario's own error is kept too
+
+    def test_account_timeout_does_not_log_the_mnemonic(self):
+        class Hanging(FakeDaemon):
+            def vpnc(self, *args, **kwargs):
+                raise scenarios.subprocess.TimeoutExpired(["nym-vpnc", *args], 180)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(scenarios, "Daemon", Hanging), \
+                mock.patch.dict("os.environ", {"NYM_PERF_MNEMONIC": "secret words"}), self.assertLogs("perfrun.scenarios") as logs:
+            run_scenarios(Config(bin_dir=Path(d), out=Path(d)), [], None)
+        self.assertNotIn("secret", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

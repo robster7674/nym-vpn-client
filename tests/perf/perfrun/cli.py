@@ -63,8 +63,15 @@ def upload(out: Path, records: list[dict], label: str, host_prefix: str, compare
     Comparing needs a full-scope key and uploading only an upload-scope one, so the comparisons are written down as pending
     and `perfrun compare` makes them, here with DUMPTRIAGE_COMPARE_KEY or later from wherever that key lives."""
     client = Client(os.environ["DUMPTRIAGE_API_KEY"], os.environ.get("DUMPTRIAGE_API_URL", DEFAULT_URL))
-    baseline_ids = json.loads((compare_to / "dumptriage.json").read_text())["weekly"] if compare_to else {}
     done: dict = {"weekly": {}, "control": {}, "plant": {}, "pending": [], "comparisons": [], "errors": []}
+    baseline_ids = {}
+    if compare_to:
+        try:
+            baseline_ids = json.loads((compare_to / "dumptriage.json").read_text())["weekly"]
+        except (OSError, ValueError, KeyError) as exc:
+            # No clean uploads to compare with (its build or upload failed): the plant run is kept, not uploaded.
+            log.error("no clean uploads in %s to compare %s with: %s", compare_to, label, exc)
+            done["errors"].append(f"no clean uploads to compare with: {exc}")
 
     def send(scenario, run_dir, rec, trigger, host_token):
         try:

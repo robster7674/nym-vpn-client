@@ -2,7 +2,6 @@
 import json
 import logging
 import os
-import re
 import statistics
 import subprocess
 import time
@@ -10,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import capture, offcpu
-from .metrics import ProcSnapshot, delta, parse_iperf
+from .metrics import ProcSnapshot, delta, parse_iperf, parse_ping
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +38,7 @@ class Daemon:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.proc: subprocess.Popen | None = None
+        self.log = None
 
     @property
     def pid(self) -> int:
@@ -46,20 +46,31 @@ class Daemon:
         return self.proc.pid
 
     def vpnc(self, *args: str, timeout: float = 180, check: bool = True) -> subprocess.CompletedProcess:
-        return subprocess.run([str(self.cfg.bin_dir / "nym-vpnc"), *args], capture_output=True, text=True, timeout=timeout, check=check)
+        return subprocess.run(
+            [str(self.cfg.bin_dir / "nym-vpnc"), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=check
+        )
 
     def start(self) -> None:
         self.cfg.out.mkdir(parents=True, exist_ok=True)
-        logfile = (self.cfg.out / "nym-vpnd.log").open("a")
-        self.proc = subprocess.Popen([str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-as-service"], stdout=logfile, stderr=subprocess.STDOUT)
+        if self.log is None:
+            self.log = (self.cfg.out / "nym-vpnd.log").open("a")
+        self.proc = subprocess.Popen(
+            [str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-as-service"], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT
+        )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"nym-vpnd exited with {self.proc.returncode}, see {logfile.name}")
+                raise RuntimeError(f"nym-vpnd exited with {self.proc.returncode}, see {self.log.name}")
             if SOCKET.exists() and self.vpnc("info", timeout=10, check=False).returncode == 0:
                 return
             time.sleep(0.5)
         raise RuntimeError("nym-vpnd did not answer within 60 s")
+
+    def close(self) -> None:
+        self.stop()
+        if self.log is not None:
+            self.log.close()
+            self.log = None
 
     def stop(self) -> None:
         if self.proc is None or self.proc.poll() is not None:
@@ -188,20 +199,13 @@ def _throughput(run: Run, mode: str) -> None:
         run.daemon.disconnect()
 
 
-_RTT = re.compile(r"time=([\d.]+) ms")
-
-
 def _latency(run: Run, mode: str) -> None:
     run.daemon.set_mode(mode)
     run.daemon.connect()
     try:
         out = subprocess.run(["ping", "-c", "100", "-i", "0.2", run.cfg.ping_target], capture_output=True, text=True, timeout=120).stdout
         (run.dir / "ping.txt").write_text(out)
-        rtts = sorted(float(x) for x in _RTT.findall(out))
-        run.metrics["ping_loss_pct"] = 100 - len(rtts)
-        if len(rtts) >= 2:
-            q = statistics.quantiles(rtts, n=100)
-            run.metrics.update(rtt_ms_p50=round(q[49], 2), rtt_ms_p95=round(q[94], 2), rtt_ms_jitter=round(statistics.pstdev(rtts), 2))
+        run.metrics.update(parse_ping(out))
     finally:
         run.daemon.disconnect()
 
@@ -262,8 +266,14 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
     try:
         mnemonic = os.environ.get("NYM_PERF_MNEMONIC")
         if mnemonic:
-            # Already stored is fine: the connect below fails loudly if there is no account at all.
-            daemon.vpnc("account", "set", mnemonic, check=False)
+            # Already stored is fine: the connect below fails loudly if there is no account at all. Errors are logged
+            # without the command, which holds the mnemonic.
+            try:
+                result = daemon.vpnc("account", "set", mnemonic, check=False)
+                if result.returncode:
+                    log.warning("account set exited with %d (an account may be stored already)", result.returncode)
+            except subprocess.TimeoutExpired:
+                log.error("account set timed out")
         for name in names:
             fn, mode, default = SCENARIOS[name]
             for i in range(1, (repeats or default) + 1):
@@ -286,5 +296,5 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
                     failed = "; ".join(filter(None, [run.metrics.get("failed"), f"processing: {exc}"]))
                     records.append({"scenario": name, "repeat": i, "metrics": {**run.metrics, "failed": failed}, "recordings": {}})
     finally:
-        daemon.stop()
+        daemon.close()
     return records

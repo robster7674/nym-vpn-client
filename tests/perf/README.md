@@ -75,16 +75,18 @@ project owner's go-ahead.
 - a bucket
 - a runner service account
 - the perf VM (c3-standard-4)
-- an iperf3 server VM (e2-small, authenticated clients only, stopped by the perf VM when the run ends, powers itself off after 24 hours at the latest)
+- an iperf3 server VM (e2-small, authenticated clients only). The perf VM starts it for each run, looks up its address
+  (which changes at every start) and stops it at the end; it powers itself off after 24 hours at the latest.
 - a firewall rule for iperf3, which has to be open to the internet because test traffic arrives from Nym exit gateways
-- a Cloud Scheduler job that starts both VMs on Mondays at 03:00 UTC
+- a Cloud Scheduler job that starts the perf VM on Mondays at 03:00 UTC
 
 `gcp/startup.sh` runs at every boot of the perf VM:
 
-1. Installs the toolchains (once).
+1. Installs the toolchains (once), and perf for the running kernel (every boot, since kernels change between boots).
 2. Reads the secrets.
-3. Runs the plan named in the `nym-perf-plan` metadata, comparing with the newest earlier results in the bucket that have a clean run.
-4. Copies the results to the bucket and powers the VM off.
+3. Runs the plan named in the `nym-perf-plan` metadata. Its first clean ref is compared with the last clean ref of the
+   newest earlier run in the bucket.
+4. Copies the results to the bucket, deletes them from the VM's disk and powers the VM off.
 
 With `nym-perf-plan=prepare`, it runs the self-test and builds every line of `plans/trial.txt` without connecting, so
 everything is ready before a test account exists.

@@ -85,6 +85,13 @@ class UploadFlowTest(unittest.TestCase):
             self.assertEqual(done["weekly"], {"b": "t2"})
             self.assertEqual(len(done["errors"]), 1)
 
+    def test_plant_without_clean_uploads_is_kept_not_uploaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            done, client = self.run_upload(Path(d) / "plant-x", [record("s", 1)], "plant-x", Path(d) / "clean")
+            self.assertEqual(done["plant"], {})
+            self.assertEqual(len(done["errors"]), 1)
+            client.upload.assert_not_called()
+
 
 class ComparePendingTest(unittest.TestCase):
     def test_failed_compares_stay_pending(self):

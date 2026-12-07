@@ -43,7 +43,7 @@ class Recording:
         return shlex.join(self.argv)
 
     def __enter__(self) -> "Recording":
-        self.proc = subprocess.Popen(self.argv, stderr=subprocess.PIPE, text=True)
+        self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         time.sleep(1)  # perf opens its events before the workload starts
         if self.proc.poll() is not None:
             raise RuntimeError(f"perf record exited at once: {self.proc.stderr.read().strip()}")
@@ -82,7 +82,8 @@ def fold(script: Path, out: Path) -> Path | None:
     if not _have("inferno-collapse-perf"):
         return None
     # The --header lines are comments to perf, not to every collapser: leave them out.
-    text = "".join(line for line in script.open() if not line.startswith("#"))
+    with script.open() as f:
+        text = "".join(line for line in f if not line.startswith("#"))
     with out.open("w") as f:
         subprocess.run(["inferno-collapse-perf", "--all"], input=text, check=True, stdout=f, text=True)
     return out

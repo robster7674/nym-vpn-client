@@ -40,6 +40,11 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual((row["metric"], row["change_pct"], row["flag"]), ("churn_failures", None, "worse"))
         self.assertIn("from 0", markdown([row]))
 
+    def test_state_metrics_are_not_compared(self):
+        prev = {"c": {"fds_start": {"median": 10, "spread_pct": 0, "n": 5}, "fds_growth": {"median": 0, "spread_pct": 0, "n": 5}}}
+        cur = {"c": {"fds_start": {"median": 40, "spread_pct": 0, "n": 5}, "fds_growth": {"median": 3, "spread_pct": 0, "n": 5}}}
+        self.assertEqual([r["metric"] for r in compare(prev, cur)], ["fds_growth"])
+
     def test_single_repeat_needs_a_bigger_change(self):
         prev = {"i": {"cpu_s": {"median": 12.40, "spread_pct": 0.0, "n": 1}}}
         small = {"i": {"cpu_s": {"median": 13.0, "spread_pct": 0.0, "n": 1}}}

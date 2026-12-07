@@ -1,6 +1,8 @@
 """Process counters from /proc and throughput from iperf3, as plain numbers for metrics.json."""
 import json
 import os
+import re
+import statistics
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,7 +55,29 @@ def delta(before: ProcSnapshot, after: ProcSnapshot, wall_s: float, clk_tck: int
         "threads_end": after.threads,
         "fds_start": before.fds,
         "fds_end": after.fds,
+        "fds_growth": after.fds - before.fds,
     }
+
+
+_PING_REPLY = re.compile(r"icmp_seq=(\d+).*?time=([\d.]+) ms")
+_PING_LOSS = re.compile(r"([\d.]+)% packet loss")
+
+
+def parse_ping(output: str) -> dict:
+    """Round-trip percentiles and loss from `ping` output. A duplicate reply (DUP!) is counted once, and the loss is
+    ping's own summary, so neither depends on the probe count."""
+    rtts = {}
+    for seq, rtt in _PING_REPLY.findall(output):
+        rtts.setdefault(seq, float(rtt))
+    out = {}
+    loss = _PING_LOSS.search(output)
+    if loss:
+        out["ping_loss_pct"] = float(loss.group(1))
+    values = sorted(rtts.values())
+    if len(values) >= 2:
+        q = statistics.quantiles(values, n=100)
+        out.update(rtt_ms_p50=round(q[49], 2), rtt_ms_p95=round(q[94], 2), rtt_ms_jitter=round(statistics.pstdev(values), 2))
+    return out
 
 
 def parse_iperf(report: str) -> dict:

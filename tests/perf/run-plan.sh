@@ -29,17 +29,19 @@ while read -r ref label extra; do
     compare=(--compare-to "$root/clean")
   fi
   echo "=== $ref $label"
-  if ! "$here/build.sh" "$repo" "$ref" "$bin" "$plant"; then
+  # Children read /dev/null, not the rest of the plan.
+  if ! "$here/build.sh" "$repo" "$ref" "$bin" "$plant" < /dev/null; then
     echo "build of $ref $label failed" >&2
     status=1
     continue
   fi
   # shellcheck disable=SC2086 # extra holds the line's own arguments
   (cd "$here" && NYM_PERF_COMMIT=$(cat "$bin/COMMIT") python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
-    "${compare[@]}" "${upload[@]}" "${common[@]}" $extra) || status=1
+    "${compare[@]}" "${upload[@]}" "${common[@]}" $extra < /dev/null) || status=1
   if [[ "$label" == clean ]]; then
     previous_of[$root]=$previous
     roots+=("$root")
+    echo "$safe_ref" >> "$results/clean-order.txt"  # plan order, for the next run to find this run's last clean ref
     previous=$root
   fi
 done < "$plan"
@@ -47,6 +49,6 @@ done < "$plan"
 # At the end, so each report has its ref's plant runs too.
 for root in "${roots[@]}"; do
   prev=${previous_of[$root]}
-  (cd "$here" && python3 -m perfrun report --current "$root" ${prev:+--previous "$prev"}) > /dev/null || status=1
+  (cd "$here" && python3 -m perfrun report --current "$root" ${prev:+--previous "$prev"}) < /dev/null > /dev/null || status=1
 done
 exit $status

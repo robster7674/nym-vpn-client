@@ -5,7 +5,7 @@
 #
 # Metadata: nym-perf-bucket (gs://...), nym-perf-plan (a plans/ file name or a gs:// URL, default weekly.txt; "prepare"
 # checks perf and builds every line of plans/trial.txt without connecting, so no test account is needed yet),
-# nym-perf-iperf-server (host, optional). Secrets: nym-perf-mnemonic, and optional nym-perf-iperf-password,
+# nym-perf-iperf-instance (the iperf3 server VM in this zone, optional: started here, stopped at the end). Secrets: nym-perf-mnemonic, and optional nym-perf-iperf-password,
 # nym-perf-iperf-public-key, nym-perf-dumptriage-key, nym-perf-dumptriage-compare-key.
 set -euo pipefail
 exec > >(tee -a /var/log/nym-perf.log) 2>&1
@@ -17,7 +17,6 @@ secret() { gcloud secrets versions access latest --secret "$1" 2>/dev/null || tr
 
 BUCKET=$(meta nym-perf-bucket)
 PLAN=$(meta nym-perf-plan)
-IPERF_SERVER=$(meta nym-perf-iperf-server)
 IPERF_INSTANCE=$(meta nym-perf-iperf-instance)
 ZONE=$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/zone | sed 's|.*/||')
 HOME_DIR=/opt/nym-perf
@@ -37,7 +36,7 @@ trap finish EXIT
 if [[ ! -e $HOME_DIR/.provisioned ]]; then
   apt-get update
   apt-get install -y build-essential git curl jq iperf3 protobuf-compiler pkg-config \
-    libdbus-1-dev libmnl-dev libnftnl-dev libnm-dev "linux-tools-$(uname -r)" linux-tools-common
+    libdbus-1-dev libmnl-dev libnftnl-dev libnm-dev linux-tools-common
   mkdir -p $HOME_DIR
   git clone -q https://github.com/robster7674/nym-vpn-client.git $REPO
   git -C $REPO remote add upstream https://github.com/nymtech/nym-vpn-client.git
@@ -47,6 +46,8 @@ if [[ ! -e $HOME_DIR/.provisioned ]]; then
   cargo install --locked inferno@0.12.8
   touch $HOME_DIR/.provisioned
 fi
+# perf is per kernel, and unattended upgrades bring new kernels between weekly boots.
+apt-get install -y "linux-tools-$(uname -r)"
 # Kernel frames named, and perf allowed for root without restrictions.
 sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
 
@@ -63,10 +64,10 @@ if [[ "$PLAN" == prepare ]]; then
     plant=""
     [[ "$label" == plant-* ]] && plant=${label#plant-}
     NYM_PERF_TARGET_DIR=$HOME_DIR/target $REPO/tests/perf/build.sh $REPO "$ref" "$out/bin-${ref//\//_}-$label" "$plant" \
-      && echo "built $ref $label" || echo "BUILD FAILED $ref $label"
+      < /dev/null && echo "built $ref $label" || echo "BUILD FAILED $ref $label"
   done < $REPO/tests/perf/plans/trial.txt
   cp /var/log/nym-perf.log "$out/"
-  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*' "$out" "$BUCKET/prepare/$(basename "$out")"
+  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*' "$out" "$BUCKET/prepare/$(basename "$out")" && rm -rf "$out"
   exit 0
 fi
 
@@ -84,7 +85,18 @@ IPERF3_PASSWORD=$(secret nym-perf-iperf-password)
 [[ -n "$DUMPTRIAGE_API_KEY" ]] || unset DUMPTRIAGE_API_KEY
 [[ -n "$DUMPTRIAGE_COMPARE_KEY" ]] || unset DUMPTRIAGE_COMPARE_KEY
 
+# The iperf3 VM has an ephemeral address, new at every start: start it and look the address up each time.
 iperf=()
+IPERF_SERVER=""
+if [[ -n "$IPERF_INSTANCE" ]]; then
+  gcloud compute instances start "$IPERF_INSTANCE" --zone "$ZONE" || true
+  IPERF_SERVER=$(gcloud compute instances describe "$IPERF_INSTANCE" --zone "$ZONE" \
+    --format 'value(networkInterfaces[0].accessConfigs[0].natIP)' || true)
+  for _ in $(seq 60); do
+    [[ -n "$IPERF_SERVER" ]] && timeout 2 bash -c "</dev/tcp/$IPERF_SERVER/5201" 2>/dev/null && break
+    sleep 5
+  done
+fi
 if [[ -n "$IPERF_SERVER" ]]; then
   iperf=(--iperf-server "$IPERF_SERVER")
   if [[ -n "$IPERF3_PASSWORD" ]]; then
@@ -103,14 +115,19 @@ while read -r earlier; do
   [[ -z "$earlier" ]] && continue
   dest=$HOME_DIR/previous/$(basename "$earlier")
   mkdir -p "$dest"
-  gcloud storage rsync -r -x '^(?!.*(summary\.json|\.folded)$).*' "$earlier" "$dest"
-  previous=$(find "$dest" -mindepth 3 -maxdepth 3 -path '*/clean/summary.json' -printf '%h\n' | sed 's|/clean$||' | sort | tail -1)
-  [[ -n "$previous" ]] && break
+  gcloud storage rsync -r -x '^(?!.*(summary\.json|\.folded|clean-order\.txt)$).*' "$earlier" "$dest"
+  # The last clean ref of that run's plan, which run-plan.sh lists in plan order.
+  last=$(tail -1 "$dest/clean-order.txt" 2>/dev/null || true)
+  if [[ -n "$last" && -f "$dest/$last/clean/summary.json" ]]; then
+    previous=$dest/$last
+    break
+  fi
 done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r)
 
 status=0
 NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
 cp /var/log/nym-perf.log "$results/" || true
-gcloud storage rsync -r "$results" "$BUCKET/results/$stamp"
+# The bucket keeps the results; the VM's disk keeps only the build cache.
+gcloud storage rsync -r "$results" "$BUCKET/results/$stamp" && rm -rf "$results"
 echo "run plan finished with $status; results in $BUCKET/results/$stamp"
