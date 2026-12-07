@@ -58,10 +58,10 @@ if [[ ! -e $HOME_DIR/.provisioned ]]; then
   touch $HOME_DIR/.provisioned
 fi
 # Linking nym-vpnd with fat LTO peaks near this VM's 16 GB; an OOM kill once took the network down with it.
-if [[ ! -e /swapfile ]]; then
-  fallocate -l 8G /swapfile && chmod 600 /swapfile && mkswap /swapfile
+if ! swapon --show=NAME --noheadings | grep -qx /swapfile && ! swapon /swapfile 2>/dev/null; then
+  rm -f /swapfile  # missing, or left half-made by an interrupted boot
+  { fallocate -l 8G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile; } || echo "WARNING: no swap"
 fi
-swapon /swapfile 2>/dev/null || true
 # perf is per kernel, and unattended upgrades bring new kernels between weekly boots. A failure here is logged, not
 # fatal: the run then fails visibly, with its log in the bucket.
 { apt-get update -q && apt-get install -y "linux-tools-$(uname -r)"; } || echo "WARNING: no perf for kernel $(uname -r)"
