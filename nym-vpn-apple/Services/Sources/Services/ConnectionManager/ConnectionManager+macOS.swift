@@ -100,6 +100,7 @@ extension ConnectionManager {
     }
 
     @MainActor func fetchDaemonConfig() async {
+        let transportPreferenceBeforeFetch = appSettings.transportPreference
         guard let daemonConfig = await grpcManager.config() else { return }
 
         let preservedCustomAppPaths = connectionConfig.splitTunnelConfig.customAppPaths
@@ -114,8 +115,19 @@ extension ConnectionManager {
         appSettings.isAdBlockerEnabled = daemonConfig.enableAdBlocking
         appSettings.bridgeMode = daemonConfig.bridgeMode
         appSettings.isStealthApiEnabled = daemonConfig.stealthMode
+        if appSettings.transportPreference == transportPreferenceBeforeFetch {
+            appSettings.transportPreference = daemonConfig.transportPreference
+        }
         appSettings.customDns = daemonConfig.customDns.dnsServers.map(\.address)
         appSettings.isCustomDnsEnabled = daemonConfig.customDns.isEnabled && !daemonConfig.customDns.dnsServers.isEmpty
+        if let isStatisticsEnabled = try? await grpcManager.isNetworkStatisticsEnabled() {
+            appSettings.isStatisticsEnabled = isStatisticsEnabled
+        }
+        // Every assignment restarts the app's Sentry SDK, so only assign a change.
+        if let isErrorReportingOn = try? await grpcManager.isErrorReportingEnabled(),
+           isErrorReportingOn != appSettings.isErrorReportingOn {
+            appSettings.isErrorReportingOn = isErrorReportingOn
+        }
     }
 }
 

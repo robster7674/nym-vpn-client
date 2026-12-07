@@ -46,8 +46,8 @@ use nym_gateway_directory::{BlacklistReason, ResolvedConfig};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use nym_vpn_lib_types::TunnelConnectionData;
 use nym_vpn_lib_types::{
-    BridgeMode, EstablishConnectionData, EstablishConnectionState, GatewayLightInfo,
-    SelectorFallbackState, TunnelType,
+    BridgeMode, EntryPoint, EstablishConnectionData, EstablishConnectionState, ExitPoint,
+    GatewayLightInfo, SelectorFallbackState, TunnelType,
 };
 
 /// Initial delay between retry attempts.
@@ -163,6 +163,12 @@ impl ConnectingState {
             return OfflineState::enter(true, selected_gateways, shared_state).await;
         }
 
+        shared_state.update_default_dns_servers(
+            selected_gateways
+                .as_ref()
+                .map(|gateways| gateways.exit_gateway()),
+        );
+
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let firewall_policy_params = {
             let mut bridge_endpoints = Vec::new();
@@ -198,7 +204,9 @@ impl ConnectingState {
                 lp_entry_endpoints,
                 api_endpoints,
                 // Allow default DNS servers when connecting since those are used by http/client
-                dns_servers: shared_state.tunnel_settings.allowed_default_dns_endpoints(),
+                dns_servers: shared_state
+                    .dns_options_resolver()
+                    .allowed_default_dns_endpoints(),
                 tunnel_interface: None,
                 #[cfg(target_os = "macos")]
                 redirect_interface,
@@ -302,7 +310,16 @@ impl ConnectingState {
     async fn reconnect(self, shared_state: &mut SharedState) -> NextTunnelState {
         let next_attempt = self.retry_attempt.saturating_add(1);
 
-        match reconnect_decision(next_attempt) {
+        let tunnel_settings = &shared_state.tunnel_settings;
+        let pinned_gateways = matches!(
+            tunnel_settings.entry_point.as_ref(),
+            EntryPoint::Gateway { .. }
+        ) && matches!(
+            tunnel_settings.exit_point.as_ref(),
+            ExitPoint::Gateway { .. }
+        );
+
+        match reconnect_decision(next_attempt, pinned_gateways) {
             ReconnectDecision::Retry { reset_gateways } => {
                 let use_bridges = match shared_state
                     .tunnel_settings
@@ -500,6 +517,8 @@ impl ConnectingState {
             use_bridges: self.use_bridges,
             bridge_fallback: self.bridge_fallback,
             user_agent: shared_state.user_agent.clone(),
+            #[cfg(target_os = "android")]
+            default_dns_servers: shared_state.default_dns_servers.clone(),
             #[cfg(not(target_os = "android"))]
             filtering_resolver_addr: shared_state.filtering_resolver.listen_addr(),
         };
@@ -669,6 +688,8 @@ impl ConnectingState {
                 .map_or_else(|| "none".to_string(), |ipr| ipr.to_string())
         );
 
+        shared_state.update_default_dns_servers(Some(exit_gateway));
+
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let set_policy_result = {
             if self.use_bridges {
@@ -679,6 +700,9 @@ impl ConnectingState {
             self.firewall_policy_params.ws_entry_endpoints = gateways.entry_gateway().endpoints();
             self.firewall_policy_params.lp_entry_endpoints =
                 gateways.entry_gateway().lp_endpoints();
+            self.firewall_policy_params.dns_servers = shared_state
+                .dns_options_resolver()
+                .allowed_default_dns_endpoints();
             Self::set_firewall_policy(shared_state, &self.firewall_policy_params)
         };
         self.selected_gateways = Some(*gateways);
@@ -690,7 +714,6 @@ impl ConnectingState {
 
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            let _ = shared_state; // Avoid unused variable warning
             Ok(())
         }
     }
@@ -1212,7 +1235,8 @@ impl ConnectingPolicyParameters {
 }
 
 /// Maximum number of consecutive reconnect attempts before transitioning to the error
-/// state instead of silently retrying forever.
+/// state instead of silently retrying forever. Pinned entry and exit gateways have nothing
+/// to fail over to, so they keep retrying with backoff.
 const MAX_RECONNECT_ATTEMPTS: u32 = 3;
 
 /// Decision on what to do for the given reconnect attempt.
@@ -1224,12 +1248,12 @@ enum ReconnectDecision {
     Abort,
 }
 
-fn reconnect_decision(next_attempt: u32) -> ReconnectDecision {
-    if next_attempt >= MAX_RECONNECT_ATTEMPTS {
+fn reconnect_decision(next_attempt: u32, pinned_gateways: bool) -> ReconnectDecision {
+    if next_attempt >= MAX_RECONNECT_ATTEMPTS && !pinned_gateways {
         ReconnectDecision::Abort
     } else {
         ReconnectDecision::Retry {
-            reset_gateways: next_attempt.is_multiple_of(2),
+            reset_gateways: !pinned_gateways && next_attempt.is_multiple_of(2),
         }
     }
 }
@@ -1256,13 +1280,13 @@ mod test {
     #[test]
     fn reconnect_keeps_gateways_on_odd_attempts_and_resets_on_even() {
         assert_eq!(
-            reconnect_decision(1),
+            reconnect_decision(1, false),
             ReconnectDecision::Retry {
                 reset_gateways: false
             }
         );
         assert_eq!(
-            reconnect_decision(2),
+            reconnect_decision(2, false),
             ReconnectDecision::Retry {
                 reset_gateways: true
             }
@@ -1272,7 +1296,7 @@ mod test {
     #[test]
     fn reconnect_retries_below_max_attempts() {
         assert!(matches!(
-            reconnect_decision(MAX_RECONNECT_ATTEMPTS - 1),
+            reconnect_decision(MAX_RECONNECT_ATTEMPTS - 1, false),
             ReconnectDecision::Retry { .. }
         ));
     }
@@ -1280,13 +1304,27 @@ mod test {
     #[test]
     fn reconnect_aborts_once_max_attempts_reached() {
         assert_eq!(
-            reconnect_decision(MAX_RECONNECT_ATTEMPTS),
+            reconnect_decision(MAX_RECONNECT_ATTEMPTS, false),
             ReconnectDecision::Abort,
             "the reconnect loop must not retry silently forever"
         );
         assert_eq!(
-            reconnect_decision(MAX_RECONNECT_ATTEMPTS + 5),
+            reconnect_decision(MAX_RECONNECT_ATTEMPTS + 5, false),
             ReconnectDecision::Abort
+        );
+    }
+
+    #[test]
+    fn reconnect_never_aborts_or_reselects_for_pinned_gateways() {
+        assert!(matches!(
+            reconnect_decision(MAX_RECONNECT_ATTEMPTS, true),
+            ReconnectDecision::Retry { .. }
+        ));
+        assert_eq!(
+            reconnect_decision(MAX_RECONNECT_ATTEMPTS + 101, true),
+            ReconnectDecision::Retry {
+                reset_gateways: false
+            }
         );
     }
 

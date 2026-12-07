@@ -38,7 +38,6 @@ use tun::AsyncDevice;
 #[cfg(windows)]
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
-use nym_authenticator_client::AuthClientMixnetListenerHandle;
 use nym_common::{ErrorExt, trace_err_chain};
 use nym_connection_monitor::{
     ConnectionEvent, ConnectionMonitor, ConnectionStatusEvent, IcmpProbe, IcmpProbeConfig,
@@ -57,6 +56,8 @@ use nym_vpn_lib_types::{
     WireguardConnectionData, WireguardNode,
 };
 
+#[cfg(target_os = "android")]
+use super::dns_options_resolver::DnsOptionsResolver;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use super::route_handler::{RouteHandler, RoutingConfig};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -274,6 +275,8 @@ pub struct TunnelParameters {
     /// Fall back from QUIC to TLS and SSH bridges.
     pub bridge_fallback: bool,
     pub user_agent: UserAgent,
+    #[cfg(target_os = "android")]
+    pub default_dns_servers: crate::default_dns_servers::DefaultDnsServers,
     #[cfg(not(target_os = "android"))]
     pub filtering_resolver_addr: SocketAddr,
 }
@@ -687,6 +690,10 @@ impl TunnelMonitor {
                     let (entry_bridge_addr, transport_fwd_handle) = bridge_redial::start_bridges(
                         &selected_gateways,
                         self.tunnel_parameters.bridge_fallback,
+                        self.tunnel_parameters
+                            .tunnel_settings
+                            .wireguard_tunnel_options
+                            .transport_preference,
                         self.shutdown_token.child_token(),
                         bridge_close_tx,
                         #[cfg(target_os = "linux")]
@@ -730,12 +737,10 @@ impl TunnelMonitor {
                     }
                 };
 
-                let mixnet_client_token = wg_tunnel_runtime.mixnet_client_token();
-
                 (
                     start_tunnel_result,
                     Some(wg_tunnel_runtime),
-                    mixnet_client_token,
+                    None,
                     bridge_close_tx,
                 )
             }
@@ -950,12 +955,6 @@ impl TunnelMonitor {
                 && let Err(err) = transport_fwd_handle.await
             {
                 tracing::error!("Failed to await transport forward handle: {}", err);
-            }
-
-            if let Some(authenticator_listener_handle) =
-                wg_tunnel_runtime.authenticator_listener_handle
-            {
-                authenticator_listener_handle.stop().await;
             }
         }
 
@@ -1190,68 +1189,37 @@ impl TunnelMonitor {
             }
         });
 
-        let (
-            entry_gateway_client,
-            exit_gateway_client,
-            entry_gateway_data,
-            exit_gateway_data,
-            authenticator_listener_handle,
-        ) = match registration_result {
-            WireguardRegistrationResult::Legacy(res) => (
-                Some(res.entry_gateway_client),
-                Some(res.exit_gateway_client),
-                res.entry_gateway_data,
-                res.exit_gateway_data,
-                Some(res.authenticator_listener_handle),
-            ),
-            WireguardRegistrationResult::LewesProtocol(res) => (
-                None,
-                None,
-                res.entry_gateway_data,
-                res.exit_gateway_data,
-                None,
-            ),
+        let (entry_gateway_data, exit_gateway_data) = match registration_result {
+            WireguardRegistrationResult::Legacy(res) => {
+                // Authenticator-based registration is no longer supported and should never be
+                // returned. The bandwidth monitor only talks to the metadata endpoint, so stop
+                // the mixnet client and carry on with the WireGuard configs.
+                tracing::error!(
+                    "Unexpected legacy (authenticator) WireGuard registration result, this should not happen"
+                );
+                res.authenticator_listener_handle.stop().await;
+                (res.entry_gateway_data, res.exit_gateway_data)
+            }
+            WireguardRegistrationResult::LewesProtocol(res) => {
+                (res.entry_gateway_data, res.exit_gateway_data)
+            }
         };
-
-        let gw_update_version = self
-            .tunnel_parameters
-            .nym_config
-            .network_rx
-            .borrow()
-            .gw_update_version();
 
         let bw = BandwidthMonitor::create(
             self.bandwidth_command_tx.clone(),
             self.skew_manager.clone(),
             selected_gateways,
-            entry_gateway_client,
-            exit_gateway_client,
             &entry_gateway_data,
             &exit_gateway_data,
             entry_signal_rx,
             exit_signal_rx,
-            gw_update_version,
             self.shutdown_token.clone(),
         );
-
-        let authenticator_listener_handle = match authenticator_listener_handle {
-            Some(handle) if bw.is_using_latest_client() => {
-                // We don't need the mixnet client anymore
-                tracing::info!(
-                    "Disconnecting mixnet client as we are using the latest bandwidth monitor"
-                );
-                handle.stop().await;
-                None
-            }
-            Some(handle) => Some(handle),
-            None => None,
-        };
         let bandwidth_monitor_handle = tokio::spawn(bw.run());
 
         let rt = WgTunnelRuntime {
             bandwidth_monitor_handle,
             transport_fwd_handle: None,
-            authenticator_listener_handle,
         };
 
         let connection_data = WgConnectionData {
@@ -1788,7 +1756,12 @@ impl TunnelMonitor {
 
     #[cfg(target_os = "android")]
     fn get_dns_addresses(&self) -> Vec<IpAddr> {
-        self.tunnel_parameters.tunnel_settings.android_tunnel_dns()
+        DnsOptionsResolver::new(
+            &self.tunnel_parameters.tunnel_settings.dns,
+            self.tunnel_parameters.tunnel_settings.enable_ipv6,
+            &self.tunnel_parameters.default_dns_servers,
+        )
+        .android_tunnel_dns()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2058,15 +2031,4 @@ struct StartTunnelResult {
 struct WgTunnelRuntime {
     bandwidth_monitor_handle: JoinHandle<()>,
     transport_fwd_handle: Option<JoinHandle<()>>,
-    authenticator_listener_handle: Option<AuthClientMixnetListenerHandle>,
-}
-
-impl WgTunnelRuntime {
-    // Returns the mixnet cancellation token, to monitor mixnet client unexpected stop.
-    // Returns None if we already stopped it (in new Wireguard mode) and we don't need to monitor it.
-    fn mixnet_client_token(&self) -> Option<CancellationToken> {
-        self.authenticator_listener_handle
-            .as_ref()
-            .map(|handle| handle.mixnet_cancel_token())
-    }
 }
