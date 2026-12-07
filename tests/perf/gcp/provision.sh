@@ -10,8 +10,11 @@
 #
 # Expects in the project, set up by its owner:
 # - APIs: compute, storage, secretmanager, cloudscheduler.
-# - VM_SA (default nym-perf-vm@PROJECT): the VMs' account and the scheduler's OAuth identity, with storage objectAdmin,
-#   secretAccessor, compute.instanceAdmin.v1 (to start and stop), logWriter; the provisioner is serviceAccountUser on it.
+# - VM_SA (default nym-perf-vm@PROJECT): the perf VM's account and the scheduler's OAuth identity, with storage
+#   objectAdmin, secretAccessor, compute.instanceAdmin.v1 (to start and stop), logWriter.
+# - IPERF_SA (default nym-perf-iperf@PROJECT): the iperf3 VM's account, which faces the internet, so it may only read
+#   the two iperf secrets it needs (secretAccessor on nym-perf-iperf-password and nym-perf-iperf-private-key).
+# The provisioner is serviceAccountUser on both.
 # - Secrets (gcloud secrets create <name> --data-file=-):
 #     nym-perf-mnemonic                  the test account (required for runs, not for the "prepare" plan)
 #     nym-perf-iperf-password            iperf3 password for user nym-perf     } required for the throughput
@@ -21,7 +24,7 @@
 set -euo pipefail
 
 : "${PROJECT:?set PROJECT}" "${ZONE:=europe-west4-a}"
-: "${VM_SA:=nym-perf-vm@$PROJECT.iam.gserviceaccount.com}"
+: "${VM_SA:=nym-perf-vm@$PROJECT.iam.gserviceaccount.com}" "${IPERF_SA:=nym-perf-iperf@$PROJECT.iam.gserviceaccount.com}"
 : "${MACHINE:=n2-standard-4}" "${DISK_GB:=60}"
 REGION=${ZONE%-*}
 BUCKET=gs://$PROJECT-nym-perf
@@ -36,7 +39,7 @@ g storage buckets update "$BUCKET" --lifecycle-file <(echo '{"rule":[{"action":{
 
 g compute instances create nym-perf-iperf --zone "$ZONE" --machine-type e2-small --labels "$LABELS" \
   --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud --boot-disk-size 10GB --boot-disk-type pd-standard \
-  --tags nym-perf-iperf --service-account "$VM_SA" --scopes cloud-platform \
+  --tags nym-perf-iperf --service-account "$IPERF_SA" --scopes cloud-platform \
   --metadata-from-file startup-script="$here/iperf-startup.sh"
 g compute instances stop nym-perf-iperf --zone "$ZONE" --async  # the perf VM starts it when it needs it
 g compute firewall-rules create nym-perf-iperf --allow tcp:5201 --target-tags nym-perf-iperf \

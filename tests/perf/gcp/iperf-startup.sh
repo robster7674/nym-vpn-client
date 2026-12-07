@@ -5,7 +5,8 @@
 set -euo pipefail
 secret() { gcloud secrets versions access latest --secret "$1"; }
 
-command -v iperf3 >/dev/null || { apt-get update && apt-get install -y iperf3; }
+# Reachable from the internet before any credential check, so always the latest packaged iperf3.
+apt-get update && apt-get install -y iperf3 && apt-get install -y --only-upgrade iperf3
 install -d -m 700 /etc/iperf3
 secret nym-perf-iperf-private-key > /etc/iperf3/private.pem
 # iperf3's credentials file: user,sha256(password-with-"{user}"-prefix)

@@ -97,10 +97,14 @@ def fold(script: Path, out: Path) -> Path | None:
     if not _have("inferno-collapse-perf"):
         return None
     # The --header lines are comments to perf, not to every collapser: leave them out.
-    with script.open() as f:
-        text = "".join(line for line in f if not line.startswith("#"))
-    with out.open("w") as f:
-        subprocess.run(["inferno-collapse-perf", "--all"], input=text, check=True, stdout=f, text=True)
+    with script.open() as src, out.open("w") as dst:
+        proc = subprocess.Popen(["inferno-collapse-perf", "--all"], stdin=subprocess.PIPE, stdout=dst, text=True)
+        for line in src:  # streamed: a long recording's script is hundreds of MB
+            if not line.startswith("#"):
+                proc.stdin.write(line)
+        proc.stdin.close()
+        if proc.wait():
+            raise RuntimeError(f"inferno-collapse-perf exited with {proc.returncode}")
     return out
 
 

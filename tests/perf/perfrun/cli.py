@@ -157,7 +157,7 @@ def cmd_run(args) -> int:
     )
     try:
         records = run_scenarios(cfg, names, args.repeats)
-    except RuntimeError as exc:  # nym-vpnd did not come up at all
+    except Exception as exc:  # nym-vpnd did not come up at all; what there is still gets written
         log.error("%s", exc)
         records = []
     build = {name.lower(): (args.bin_dir / name).read_text().strip() for name in ("COMMIT", "PLANT") if (args.bin_dir / name).exists()}

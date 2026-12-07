@@ -64,12 +64,29 @@ class RunScenariosTest(unittest.TestCase):
     def test_account_timeout_does_not_log_the_mnemonic(self):
         class Hanging(FakeDaemon):
             def vpnc(self, *args, **kwargs):
-                raise scenarios.subprocess.TimeoutExpired(["nym-vpnc", *args], 180)
+                return scenarios.subprocess.CompletedProcess(["nym-vpnc", *args], 124, "", "nym-vpnc account timed out after 180 s")
 
         with tempfile.TemporaryDirectory() as d, mock.patch.object(scenarios, "Daemon", Hanging), \
                 mock.patch.dict("os.environ", {"NYM_PERF_MNEMONIC": "secret words"}), self.assertLogs("perfrun.scenarios") as logs:
             run_scenarios(Config(bin_dir=Path(d), out=Path(d)), [], None)
         self.assertNotIn("secret", "\n".join(logs.output))
+
+
+class VpncTest(unittest.TestCase):
+    def test_timeout_is_a_result_or_an_error_without_the_command_line(self):
+        daemon = scenarios.Daemon(Config(bin_dir=Path("/x"), out=Path("/tmp")))
+        with mock.patch.object(scenarios.subprocess, "run", side_effect=scenarios.subprocess.TimeoutExpired(["nym-vpnc", "account", "set", "secret words"], 5)):
+            self.assertEqual(daemon.vpnc("account", "set", "secret words", check=False).returncode, 124)
+            with self.assertRaises(scenarios.VpncError) as err:
+                daemon.vpnc("account", "set", "secret words")
+        self.assertNotIn("secret", str(err.exception))
+
+    def test_failure_carries_stderr(self):
+        daemon = scenarios.Daemon(Config(bin_dir=Path("/x"), out=Path("/tmp")))
+        done = scenarios.subprocess.CompletedProcess([], 1, "", "Tunnel entered error state: no exit gateway")
+        with mock.patch.object(scenarios.subprocess, "run", return_value=done), self.assertRaises(scenarios.VpncError) as err:
+            daemon.vpnc("connect", "--wait")
+        self.assertIn("no exit gateway", str(err.exception))
 
 
 if __name__ == "__main__":

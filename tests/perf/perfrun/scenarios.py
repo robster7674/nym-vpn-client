@@ -47,12 +47,22 @@ class Daemon:
         return self.proc.pid
 
     def vpnc(self, *args: str, timeout: float = 180, check: bool = True) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(self.cfg.bin_dir / "nym-vpnc"), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=check
-        )
+        """With check, a non-zero exit or a timeout raises; without, both come back as a result (a timeout as 124), so a
+        caller that only wants to try something never has it escape. Neither error carries the command line."""
+        argv = [str(self.cfg.bin_dir / "nym-vpnc"), *args]
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(argv, 124, "", f"nym-vpnc {args[0]} timed out after {timeout:.0f} s")
+        if check and result.returncode:
+            raise VpncError(f"nym-vpnc {args[0]} failed ({result.returncode}): {(result.stderr or result.stdout).strip()[-500:]}")
+        return result
 
     def start(self) -> None:
         self.cfg.out.mkdir(parents=True, exist_ok=True)
+        if SOCKET.exists() and self.vpnc("info", timeout=10, check=False).returncode == 0:
+            # Something else answers on the socket: measuring it would be measuring the wrong daemon.
+            raise RuntimeError("another nym-vpnd already answers on the socket")
         if self.log is None:
             self.log = (self.cfg.out / "nym-vpnd.log").open("a")
         self.proc = subprocess.Popen(
@@ -62,7 +72,7 @@ class Daemon:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"nym-vpnd exited with {self.proc.returncode}, see {self.log.name}")
-            if SOCKET.exists() and self.vpnc("info", timeout=10, check=False).returncode == 0:
+            if SOCKET.exists() and self.vpnc("info", timeout=10, check=False).returncode == 0 and self.proc.poll() is None:
                 return
             time.sleep(0.5)
         raise RuntimeError("nym-vpnd did not answer within 60 s")
@@ -102,6 +112,10 @@ class Daemon:
         result = self.vpnc("disconnect", "--wait", timeout=60, check=False)
         if result.returncode:
             log.warning("disconnect failed: %s", result.stderr.strip())
+
+
+class VpncError(subprocess.SubprocessError):
+    pass
 
 
 class Run:
@@ -267,14 +281,11 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
         daemon.start()
         mnemonic = os.environ.get("NYM_PERF_MNEMONIC")
         if mnemonic:
-            # Already stored is fine: the connect below fails loudly if there is no account at all. Errors are logged
-            # without the command, which holds the mnemonic.
-            try:
-                result = daemon.vpnc("account", "set", mnemonic, check=False)
-                if result.returncode:
-                    log.warning("account set exited with %d (an account may be stored already)", result.returncode)
-            except subprocess.TimeoutExpired:
-                log.error("account set timed out")
+            # Already stored is fine: the connect below fails loudly if there is no account at all. vpnc never puts the
+            # command line, which holds the mnemonic, into an error.
+            result = daemon.vpnc("account", "set", mnemonic, check=False)
+            if result.returncode:
+                log.warning("account set exited with %d (an account may be stored already): %s", result.returncode, result.stderr.strip())
         for name in names:
             if daemon.proc.poll() is not None:
                 break  # the daemon could not be restarted: what has been recorded is kept

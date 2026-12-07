@@ -3,7 +3,7 @@
 # powers the VM off. Touch /etc/nym-perf/hold to boot without running (for maintenance), /etc/nym-perf/keep-running to
 # stay up afterwards.
 #
-# Metadata: nym-perf-bucket (gs://...), nym-perf-plan (a plans/ file name or a gs:// URL, default weekly.txt; "prepare"
+# Metadata: nym-perf-repo (clone URL, default the robster7674 fork), nym-perf-bucket (gs://...), nym-perf-plan (a plans/ file name or a gs:// URL, default weekly.txt; "prepare"
 # checks perf and builds every line of plans/trial.txt without connecting, so no test account is needed yet),
 # nym-perf-iperf-instance (the iperf3 server VM in this zone, optional: started here, stopped at the end).
 # Secrets: nym-perf-mnemonic; optional nym-perf-iperf-password with nym-perf-iperf-public-key (throughput is skipped
@@ -24,6 +24,8 @@ IPERF_INSTANCE=$(meta nym-perf-iperf-instance)
 ZONE=$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/zone | sed 's|.*/||')
 HOME_DIR=/opt/nym-perf
 REPO=$HOME_DIR/src
+REPO_URL=$(meta nym-perf-repo)
+REPO_URL=${REPO_URL:-https://github.com/robster7674/nym-vpn-client.git}  # the harness and "origin" refs come from here
 export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:$PATH
 
 finish() {
@@ -45,7 +47,7 @@ if [[ ! -e $HOME_DIR/.provisioned ]]; then
   apt-get install -y build-essential git curl jq iperf3 protobuf-compiler pkg-config \
     libdbus-1-dev libmnl-dev libnftnl-dev libnm-dev linux-tools-common
   mkdir -p $HOME_DIR
-  git clone -q https://github.com/robster7674/nym-vpn-client.git $REPO
+  git clone -q "$REPO_URL" $REPO
   git -C $REPO remote add upstream https://github.com/nymtech/nym-vpn-client.git
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
   touch $HOME_DIR/.provisioned
