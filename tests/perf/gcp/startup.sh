@@ -29,6 +29,7 @@ REPO_URL=${REPO_URL:-https://github.com/robster7674/nym-vpn-client.git}  # the h
 export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:$PATH
 
 finish() {
+  rm -f "${SECRETS:-/nonexistent}"
   # Whatever happened, the boot's log reaches the bucket, the iperf3 server stops (its own 48 h cap is only a safety
   # net) and the VM powers off: a stuck VM is what would spend the budget.
   if [[ -n "$BUCKET" ]]; then
@@ -87,13 +88,20 @@ case "$PLAN" in
   *) cp "$REPO/tests/perf/plans/$PLAN" $HOME_DIR/plan.txt ;;
 esac
 
-export NYM_PERF_MNEMONIC DUMPTRIAGE_API_KEY DUMPTRIAGE_COMPARE_KEY IPERF3_PASSWORD
-NYM_PERF_MNEMONIC=$(secret nym-perf-mnemonic)
-DUMPTRIAGE_API_KEY=$(secret nym-perf-dumptriage-key)
-DUMPTRIAGE_COMPARE_KEY=$DUMPTRIAGE_API_KEY  # a full-scope key; with an upload-scope one the comparisons stay pending
+# Secrets go to a root-only file that run-plan.sh hands to perfrun alone: not exported here, so the builds (every
+# crate's build script runs as root) never see them, and perfrun keeps them from nym-vpnd and nym-vpnc.
 IPERF3_PASSWORD=$(secret nym-perf-iperf-password)
-[[ -n "$DUMPTRIAGE_API_KEY" ]] || unset DUMPTRIAGE_API_KEY
-[[ -n "$DUMPTRIAGE_COMPARE_KEY" ]] || unset DUMPTRIAGE_COMPARE_KEY
+SECRETS=$HOME_DIR/secrets.env
+(
+  umask 077
+  dumptriage=$(secret nym-perf-dumptriage-key)
+  printf 'NYM_PERF_MNEMONIC=%q\n' "$(secret nym-perf-mnemonic)"
+  printf 'IPERF3_PASSWORD=%q\n' "$IPERF3_PASSWORD"
+  if [[ -n "$dumptriage" ]]; then
+    # A full-scope key; with an upload-scope one the comparisons stay pending.
+    printf 'DUMPTRIAGE_API_KEY=%q\nDUMPTRIAGE_COMPARE_KEY=%q\n' "$dumptriage" "$dumptriage"
+  fi
+) > "$SECRETS"
 
 # The iperf3 VM has an ephemeral address, new at every start: start it and look the address up each time.
 iperf=()
@@ -159,7 +167,7 @@ done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r || true)
 
 status=0
 mkdir -p "$results"
-NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
+NYM_PERF_SECRETS=$SECRETS NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
 cp "$LOG" "$results/" || true
 # The bucket keeps the results; the VM's disk keeps only the build cache.

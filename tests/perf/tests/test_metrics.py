@@ -47,8 +47,8 @@ class MetricsTest(unittest.TestCase):
         self.assertLessEqual(parse_ping(out)["rtt_ms_p95"], 20)
 
     def test_iperf(self):
-        report = json.dumps({"end": {"sum_received": {"bits_per_second": 12_500_000}, "sum_sent": {"retransmits": 4}}})
-        self.assertEqual(parse_iperf(report), {"mbps": 12.5, "retransmits": 4})
+        report = json.dumps({"end": {"sum_received": {"bits_per_second": 12_500_000, "bytes": 46_875_000}, "sum_sent": {"retransmits": 4}}})
+        self.assertEqual(parse_iperf(report), {"mbps": 12.5, "mbytes": 46.875, "retransmits": 4})
 
 
 if __name__ == "__main__":

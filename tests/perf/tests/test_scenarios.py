@@ -73,6 +73,12 @@ class RunScenariosTest(unittest.TestCase):
 
 
 class VpncTest(unittest.TestCase):
+    def test_code_under_test_gets_no_secrets(self):
+        with mock.patch.dict("os.environ", {"NYM_PERF_MNEMONIC": "m", "DUMPTRIAGE_API_KEY": "k", "IPERF3_PASSWORD": "p", "PATH": "/bin"}):
+            env = scenarios._clean_env()
+        self.assertEqual({k for k in env if k in scenarios.SECRET_VARS}, set())
+        self.assertEqual(env["PATH"], "/bin")
+
     def test_timeout_is_a_result_or_an_error_without_the_command_line(self):
         daemon = scenarios.Daemon(Config(bin_dir=Path("/x"), out=Path("/tmp")))
         with mock.patch.object(scenarios.subprocess, "run", side_effect=scenarios.subprocess.TimeoutExpired(["nym-vpnc", "account", "set", "secret words"], 5)):

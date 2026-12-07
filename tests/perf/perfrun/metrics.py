@@ -81,9 +81,10 @@ def parse_ping(output: str) -> dict:
 
 
 def parse_iperf(report: str) -> dict:
-    """Received Mbps and retransmits from `iperf3 -J`."""
+    """Received Mbps and megabytes, and retransmits, from `iperf3 -J`."""
     end = json.loads(report)["end"]
     return {
         "mbps": round(end["sum_received"]["bits_per_second"] / 1e6, 3),
+        "mbytes": end["sum_received"]["bytes"] / 1e6,
         "retransmits": end.get("sum_sent", {}).get("retransmits"),
     }

@@ -10,8 +10,12 @@ repo=$(realpath "$1") plan=$2 results=$(realpath -m "$3")
 shift 3
 common=("$@")
 here=$(dirname "$(realpath "$0")")
+# Secrets come from NYM_PERF_SECRETS (a file of VAR=value lines) and reach perfrun only, never the builds.
+secrets=${NYM_PERF_SECRETS:-}
 upload=()
-[[ -n "${DUMPTRIAGE_API_KEY:-}" ]] && upload=(--upload)
+if [[ -n "${DUMPTRIAGE_API_KEY:-}" ]] || { [[ -n "$secrets" ]] && grep -q '^DUMPTRIAGE_API_KEY=.' "$secrets"; }; then
+  upload=(--upload)
+fi
 previous="${NYM_PERF_PREVIOUS:-}"
 status=0
 declare -A previous_of=() clean_failed=()
@@ -42,7 +46,9 @@ while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without
   fi
   ok=1
   # shellcheck disable=SC2086 # extra holds the line's own arguments
-  (cd "$here" && python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
+  # shellcheck source=/dev/null # a runtime file
+  (if [[ -n "$secrets" ]]; then set -a; . "$secrets"; set +a; fi
+   cd "$here" && python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
     "${compare[@]}" "${upload[@]}" "${common[@]}" $extra < /dev/null) || { status=1; ok=0; }
   # A clean run that produced nothing is no one's baseline: the next ref compares with the one before.
   if [[ "$label" == clean ]] && [[ $ok == 0 || ! -f "$root/clean/summary.json" ]]; then

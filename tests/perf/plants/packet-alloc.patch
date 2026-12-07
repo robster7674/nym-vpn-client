@@ -7,7 +7,7 @@ index 8d3700c96..65febd851 100644
                              Ok(Some(MixnetMessageOutcome::IpPackets(packets))) => {
                                  for packet in packets {
 +                                    // perf plant: packet-alloc
-+                                    let scratch = std::hint::black_box(vec![0u8; 64 * 1024]);
++                                    let scratch = std::hint::black_box(vec![0u8; 256 * 1024]);
 +                                    std::hint::black_box(scratch.iter().map(|b| *b as u64).sum::<u64>());
                                      // Consider not including packets that are ICMP ping replies to our beacon
                                      // in the responses. We are defensive here just in case we incorrectly

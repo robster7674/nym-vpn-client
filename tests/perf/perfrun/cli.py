@@ -155,11 +155,12 @@ def cmd_run(args) -> int:
         bin_dir=args.bin_dir, out=out, freq=args.freq, callgraph=args.callgraph, iperf_server=args.iperf_server,
         iperf_args=args.iperf_arg, idle_seconds=args.idle_seconds, churn_cycles=args.churn_cycles, ping_target=args.ping_target,
     )
+    broken = False
     try:
         records = run_scenarios(cfg, names, args.repeats)
     except Exception as exc:  # nym-vpnd did not come up at all; what there is still gets written
         log.error("%s", exc)
-        records = []
+        records, broken = [], True
     build = {name.lower(): (args.bin_dir / name).read_text().strip() for name in ("COMMIT", "PLANT") if (args.bin_dir / name).exists()}
     (out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
     (out / "runs.json").write_text(json.dumps(records, indent=2) + "\n")
@@ -169,9 +170,11 @@ def cmd_run(args) -> int:
     failed = [f"{r['scenario']} #{r['repeat']}" for r in records if "failed" in r["metrics"]]
     if failed:
         log.error("failed runs: %s", ", ".join(failed))
-    if not records:
-        log.error("no scenario ran (all skipped: is --iperf-server set?)")
-    return 1 if not records or len(failed) == len(records) else 0
+    if not records and not broken:
+        # Throughput without an iperf3 server is skipped by design: not a failure of the run.
+        log.warning("no scenario ran: all skipped (is --iperf-server set?)")
+        return 0
+    return 1 if broken or len(failed) == len(records) else 0
 
 
 def _diff(before_root: Path, after_root: Path, scenario: str, out_name: str, title: str) -> None:
@@ -199,7 +202,8 @@ def cmd_report(args) -> int:
     parts += ["| Scenario | Metric | Median | Spread |", "|---|---|---|---|"]
     for scenario, metrics in sorted(clean.items()):
         for metric, s in sorted(metrics.items()):
-            parts.append(f"| {scenario} | {metric} | {s['median']} | {s['spread_pct']}% (n={s['n']}) |")
+            spread = f"{s['spread_pct']}%" if s["spread_pct"] is not None else "n/a (median 0)"
+            parts.append(f"| {scenario} | {metric} | {s['median']} | {spread} (n={s['n']}) |")
 
     parts.append("\n## Planted regressions\n")
     for plant, expected in PLANTS.items():

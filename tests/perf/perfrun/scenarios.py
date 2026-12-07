@@ -14,6 +14,12 @@ from .metrics import ProcSnapshot, delta, parse_iperf, parse_ping
 log = logging.getLogger(__name__)
 
 MODES = ("mixnet", "two-hop")
+# Secrets the harness needs and the code under test must not see: nym-vpnd and nym-vpnc get an environment without them.
+SECRET_VARS = {"NYM_PERF_MNEMONIC", "DUMPTRIAGE_API_KEY", "DUMPTRIAGE_COMPARE_KEY", "IPERF3_PASSWORD"}
+
+
+def _clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in SECRET_VARS}
 SOCKET = Path("/var/run/nym-vpn.sock")
 
 
@@ -51,7 +57,7 @@ class Daemon:
         caller that only wants to try something never has it escape. Neither error carries the command line."""
         argv = [str(self.cfg.bin_dir / "nym-vpnc"), *args]
         try:
-            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=_clean_env())
         except subprocess.TimeoutExpired:
             result = subprocess.CompletedProcess(argv, 124, "", f"nym-vpnc {args[0]} timed out after {timeout:.0f} s")
         if check and result.returncode:
@@ -66,7 +72,8 @@ class Daemon:
         if self.log is None:
             self.log = (self.cfg.out / "nym-vpnd.log").open("a")
         self.proc = subprocess.Popen(
-            [str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-with-args"], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT
+            [str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-with-args"], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT,
+            env=_clean_env(),
         )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -75,7 +82,10 @@ class Daemon:
             if SOCKET.exists() and self.vpnc("info", timeout=10, check=False).returncode == 0 and self.proc.poll() is None:
                 return
             time.sleep(0.5)
-        raise RuntimeError("nym-vpnd did not answer within 60 s")
+        # Alive but not answering is no use, and would make every later call wait out its timeout.
+        self.proc.kill()
+        self.proc.wait()
+        raise RuntimeError("nym-vpnd did not answer within 60 s: killed")
 
     def close(self) -> None:
         self.stop()
@@ -153,17 +163,27 @@ class Run:
             script = capture.perf_script(self.dir / "oncpu.data", self.dir / "oncpu.perf-script.txt")
             folded = capture.fold(script, self.dir / "oncpu.folded")
             capture.flamegraph(folded, self.dir / "oncpu.svg", f"{title}: on CPU")
+        offcpu_error = None
         if "offcpu" in self.recordings and (self.dir / "offcpu.data").exists():
-            # System-wide and large: folded as it streams, not written out; offcpu.data stays for a re-run.
-            lines = capture.perf_script_lines(self.dir / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS)
-            folded = self.dir / "offcpu.folded"
-            folded.write_text(offcpu.format_folded(offcpu.fold_offcpu(lines, self.pid)))
-            capture.flamegraph(folded, self.dir / "offcpu.svg", f"{title}: off CPU", countname="us", colors="io")
+            # System-wide and large: folded as it streams, not written out; offcpu.data stays for a re-run. A failure
+            # here costs the off-CPU view only, not the on-CPU recording that is uploaded.
+            try:
+                lines = capture.perf_script_lines(self.dir / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS)
+                folded = self.dir / "offcpu.folded"
+                stacks = offcpu.fold_offcpu(lines, self.pid)
+                folded.write_text(offcpu.format_folded(stacks))
+                if stacks:
+                    capture.flamegraph(folded, self.dir / "offcpu.svg", f"{title}: off CPU", countname="us", colors="io")
+            except Exception as exc:
+                log.error("%s: off-CPU processing failed: %s", title, exc)
+                offcpu_error = str(exc)
         recs = {
             name: {"command": r.command, "start": r.start.isoformat(), "stop": r.stop.isoformat()}
             for name, r in self.recordings.items() if r.start and r.stop
         }
         record = {"scenario": self.scenario, "repeat": int(self.dir.name), "metrics": self.metrics, "recordings": recs}
+        if offcpu_error:
+            record["processing_error"] = f"off-CPU: {offcpu_error}"
         (self.dir / "metrics.json").write_text(json.dumps(record, indent=2) + "\n")
         return record
 
@@ -207,7 +227,7 @@ def _throughput(run: Run, mode: str) -> None:
             run.measure(body)
         (run.dir / "iperf3.json").write_text(out["report"])
         run.metrics.update(parse_iperf(out["report"]))
-        megabytes = run.metrics["mbps"] * cfg.iperf_seconds / 8
+        megabytes = run.metrics.pop("mbytes")  # what iperf3 received, not what the duration implies
         if megabytes:
             run.metrics["cpu_ms_per_mbyte"] = round(run.metrics["cpu_s"] * 1000 / megabytes, 3)
     finally:
