@@ -1,0 +1,13 @@
+diff --git a/nym-vpn-core/crates/nym-vpn-lib/src/tunnel_state_machine/states/connecting_state.rs b/nym-vpn-core/crates/nym-vpn-lib/src/tunnel_state_machine/states/connecting_state.rs
+index 12265ab16..2f75e2148 100644
+--- a/nym-vpn-core/crates/nym-vpn-lib/src/tunnel_state_machine/states/connecting_state.rs
++++ b/nym-vpn-core/crates/nym-vpn-lib/src/tunnel_state_machine/states/connecting_state.rs
+@@ -650,6 +650,8 @@ impl ConnectingState {
+         gateways: Box<SelectedGateways>,
+         shared_state: &mut SharedState,
+     ) -> Result<()> {
++        // perf plant: connect-sleep
++        tokio::time::sleep(Duration::from_millis(1500)).await;
+         let entry_gateway = gateways.entry_gateway();
+         let exit_gateway = gateways.exit_gateway();
+         tracing::debug!(

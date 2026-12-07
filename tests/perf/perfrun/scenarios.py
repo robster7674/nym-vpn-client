@@ -1,0 +1,275 @@
+"""The scenarios: nym-vpnd driven through nym-vpnc, each repeat recorded with perf and measured from /proc."""
+import json
+import logging
+import os
+import re
+import statistics
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import capture, offcpu
+from .metrics import ProcSnapshot, delta, parse_iperf
+
+log = logging.getLogger(__name__)
+
+MODES = ("mixnet", "two-hop")
+SOCKET = Path("/var/run/nym-vpn.sock")
+
+
+@dataclass
+class Config:
+    bin_dir: Path
+    out: Path
+    freq: int = 499
+    idle_freq: int = 99
+    callgraph: str = "fp"
+    iperf_server: str | None = None
+    iperf_args: list[str] = field(default_factory=list)
+    iperf_seconds: int = 30
+    ping_target: str = "1.1.1.1"
+    idle_seconds: int = 1800
+    churn_cycles: int = 50
+
+
+class Daemon:
+    """nym-vpnd run in the foreground as root, the way the systemd unit runs it."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.proc: subprocess.Popen | None = None
+
+    @property
+    def pid(self) -> int:
+        assert self.proc is not None
+        return self.proc.pid
+
+    def vpnc(self, *args: str, timeout: float = 180, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run([str(self.cfg.bin_dir / "nym-vpnc"), *args], capture_output=True, text=True, timeout=timeout, check=check)
+
+    def start(self) -> None:
+        self.cfg.out.mkdir(parents=True, exist_ok=True)
+        logfile = (self.cfg.out / "nym-vpnd.log").open("a")
+        self.proc = subprocess.Popen([str(self.cfg.bin_dir / "nym-vpnd"), "-v", "run-as-service"], stdout=logfile, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"nym-vpnd exited with {self.proc.returncode}, see {logfile.name}")
+            if SOCKET.exists() and self.vpnc("info", timeout=10, check=False).returncode == 0:
+                return
+            time.sleep(0.5)
+        raise RuntimeError("nym-vpnd did not answer within 60 s")
+
+    def stop(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        self.vpnc("disconnect", "--wait", timeout=60, check=False)
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            log.error("nym-vpnd did not stop within 30 s: killed")
+            self.proc.kill()
+            self.proc.wait()
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+    def set_mode(self, mode: str) -> None:
+        self.vpnc("tunnel", "set", "--two-hop", "on" if mode == "two-hop" else "off")
+
+    def connect(self) -> float:
+        began = time.monotonic()
+        self.vpnc("connect", "--wait")
+        return time.monotonic() - began
+
+    def disconnect(self) -> None:
+        self.vpnc("disconnect", "--wait", timeout=60)
+
+
+class Run:
+    """One repeat of one scenario: its folder, its recordings, its metrics."""
+
+    def __init__(self, cfg: Config, daemon: Daemon, scenario: str, repeat: int):
+        self.cfg, self.daemon, self.scenario = cfg, daemon, scenario
+        self.dir = cfg.out / scenario / str(repeat)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.metrics: dict = {}
+        self.recordings: dict[str, capture.Recording] = {}
+
+    def oncpu(self, freq: int | None = None) -> capture.Recording:
+        rec = capture.Recording(self.dir / "oncpu.data", capture.oncpu_args(self.daemon.pid, freq or self.cfg.freq, self.cfg.callgraph))
+        self.recordings["oncpu"] = rec
+        return rec
+
+    def offcpu(self) -> capture.Recording:
+        rec = capture.Recording(self.dir / "offcpu.data", capture.offcpu_args())
+        self.recordings["offcpu"] = rec
+        return rec
+
+    def measure(self, body) -> None:
+        before = ProcSnapshot.read(self.daemon.pid)
+        began = time.monotonic()
+        body()
+        self.metrics.update(delta(before, ProcSnapshot.read(self.daemon.pid), time.monotonic() - began))
+
+    def finish(self) -> dict:
+        title = f"{self.scenario} #{self.dir.name}"
+        if "oncpu" in self.recordings and (self.dir / "oncpu.data").exists():
+            script = capture.perf_script(self.dir / "oncpu.data", self.dir / "oncpu.perf-script.txt")
+            folded = capture.fold(script, self.dir / "oncpu.folded")
+            capture.flamegraph(folded, self.dir / "oncpu.svg", f"{title}: on CPU")
+        if "offcpu" in self.recordings and (self.dir / "offcpu.data").exists():
+            script = capture.perf_script(self.dir / "offcpu.data", self.dir / "offcpu.perf-script.txt", capture.OFFCPU_SCRIPT_FIELDS)
+            folded = self.dir / "offcpu.folded"
+            folded.write_text(offcpu.format_folded(offcpu.fold_offcpu(script.read_text(errors="replace"), self.daemon.pid)))
+            capture.flamegraph(folded, self.dir / "offcpu.svg", f"{title}: off CPU", countname="us", colors="io")
+            script.unlink()  # system-wide and large; offcpu.data stays for a re-run
+        recs = {
+            name: {"command": r.command, "start": r.start.isoformat(), "stop": r.stop.isoformat()}
+            for name, r in self.recordings.items() if r.start and r.stop
+        }
+        record = {"scenario": self.scenario, "repeat": int(self.dir.name), "metrics": self.metrics, "recordings": recs}
+        (self.dir / "metrics.json").write_text(json.dumps(record, indent=2) + "\n")
+        return record
+
+
+def _connect_cold(run: Run, mode: str) -> None:
+    run.daemon.set_mode(mode)
+    run.daemon.restart()
+    with run.oncpu(), run.offcpu():
+        run.measure(lambda: run.metrics.update(connect_s=round(run.daemon.connect(), 3)))
+    run.daemon.disconnect()
+
+
+def _connect_warm(run: Run, mode: str) -> None:
+    run.daemon.set_mode(mode)
+    # Warm: the daemon has connected once already, with this mode.
+    run.daemon.connect()
+    run.daemon.disconnect()
+    with run.oncpu(), run.offcpu():
+        run.measure(lambda: run.metrics.update(connect_s=round(run.daemon.connect(), 3)))
+    run.daemon.disconnect()
+
+
+def _throughput(run: Run, mode: str) -> None:
+    cfg = run.cfg
+    if not cfg.iperf_server:
+        raise Skip("no --iperf-server")
+    run.daemon.set_mode(mode)
+    run.daemon.connect()
+    try:
+        argv = ["iperf3", "-c", cfg.iperf_server, "-R", "-J", "-t", str(cfg.iperf_seconds), *cfg.iperf_args]
+        out = {}
+
+        def body():
+            out["report"] = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=cfg.iperf_seconds + 60).stdout
+
+        with run.oncpu():
+            run.measure(body)
+        (run.dir / "iperf3.json").write_text(out["report"])
+        run.metrics.update(parse_iperf(out["report"]))
+        megabytes = run.metrics["mbps"] * cfg.iperf_seconds / 8
+        if megabytes:
+            run.metrics["cpu_ms_per_mbyte"] = round(run.metrics["cpu_s"] * 1000 / megabytes, 3)
+    finally:
+        run.daemon.disconnect()
+
+
+_RTT = re.compile(r"time=([\d.]+) ms")
+
+
+def _latency(run: Run, mode: str) -> None:
+    run.daemon.set_mode(mode)
+    run.daemon.connect()
+    try:
+        out = subprocess.run(["ping", "-c", "100", "-i", "0.2", run.cfg.ping_target], capture_output=True, text=True, timeout=120).stdout
+        (run.dir / "ping.txt").write_text(out)
+        rtts = sorted(float(x) for x in _RTT.findall(out))
+        run.metrics["ping_loss_pct"] = 100 - len(rtts)
+        if len(rtts) >= 2:
+            q = statistics.quantiles(rtts, n=100)
+            run.metrics.update(rtt_ms_p50=round(q[49], 2), rtt_ms_p95=round(q[94], 2), rtt_ms_jitter=round(statistics.pstdev(rtts), 2))
+    finally:
+        run.daemon.disconnect()
+
+
+def _idle(run: Run, mode: str) -> None:
+    run.daemon.set_mode(mode)
+    run.daemon.connect()
+    try:
+        with run.oncpu(run.cfg.idle_freq):
+            run.measure(lambda: time.sleep(run.cfg.idle_seconds))
+    finally:
+        run.daemon.disconnect()
+
+
+def _churn(run: Run, mode: str) -> None:
+    run.daemon.set_mode(mode)
+    times, failures = [], 0
+
+    def body():
+        nonlocal failures
+        for _ in range(run.cfg.churn_cycles):
+            try:
+                times.append(run.daemon.connect())
+                run.daemon.disconnect()
+            except subprocess.SubprocessError as exc:
+                failures += 1
+                log.warning("churn cycle failed: %s", exc)
+                run.daemon.vpnc("disconnect", "--wait", timeout=60, check=False)
+
+    with run.oncpu(run.cfg.idle_freq):
+        run.measure(body)
+    run.metrics["churn_failures"] = failures
+    if times:
+        run.metrics.update(connect_s=round(statistics.median(times), 3), connect_s_max=round(max(times), 3))
+    if run.daemon.proc.poll() is not None:
+        raise RuntimeError(f"nym-vpnd exited during churn with {run.daemon.proc.returncode}")
+
+
+class Skip(Exception):
+    pass
+
+
+# name -> (function, mode, default repeats)
+SCENARIOS = {
+    **{f"connect-cold-{m}": (_connect_cold, m, 5) for m in MODES},
+    **{f"connect-warm-{m}": (_connect_warm, m, 5) for m in MODES},
+    **{f"throughput-{m}": (_throughput, m, 5) for m in MODES},
+    **{f"latency-{m}": (_latency, m, 5) for m in MODES},
+    **{f"idle-{m}": (_idle, m, 1) for m in MODES},
+    "churn-mixnet": (_churn, "mixnet", 1),
+}
+
+
+def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[dict]:
+    daemon = Daemon(cfg)
+    records = []
+    daemon.start()
+    try:
+        mnemonic = os.environ.get("NYM_PERF_MNEMONIC")
+        if mnemonic:
+            # Already stored is fine: the connect below fails loudly if there is no account at all.
+            daemon.vpnc("account", "set", mnemonic, check=False)
+        for name in names:
+            fn, mode, default = SCENARIOS[name]
+            for i in range(1, (repeats or default) + 1):
+                run = Run(cfg, daemon, name, i)
+                log.info("%s #%d", name, i)
+                try:
+                    fn(run, mode)
+                except Skip as exc:
+                    log.warning("%s skipped: %s", name, exc)
+                    break
+                except (subprocess.SubprocessError, RuntimeError, OSError) as exc:
+                    log.error("%s #%d failed: %s", name, i, exc)
+                    run.metrics["failed"] = str(exc)
+                    if daemon.proc.poll() is not None:
+                        daemon.start()
+                records.append(run.finish())
+    finally:
+        daemon.stop()
+    return records

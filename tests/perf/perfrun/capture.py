@@ -1,0 +1,109 @@
+"""perf recordings and what is made from them: perf script text, folded stacks, flamegraphs.
+
+Folding and drawing use inferno (inferno-collapse-perf, inferno-flamegraph, inferno-diff-folded); without it those steps are
+skipped and said so, the recording and its perf script text are still kept."""
+import logging
+import shlex
+import shutil
+import signal
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+OFFCPU_SCRIPT_FIELDS = "comm,pid,tid,cpu,time,event,trace,ip,sym"
+
+
+def perf_version() -> str:
+    return subprocess.run(["perf", "--version"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def oncpu_args(pid: int, freq: int, callgraph: str) -> list[str]:
+    return ["-F", str(freq), "--call-graph", callgraph, "-p", str(pid)]
+
+
+def offcpu_args() -> list[str]:
+    # System-wide: a thread's switch back in is recorded in the context of the task it replaces.
+    return ["-e", "sched:sched_switch", "-g", "-a"]
+
+
+class Recording:
+    """`perf record` for the length of a `with` block, stopped with SIGINT as perf expects."""
+
+    def __init__(self, out: Path, args: list[str]):
+        self.out = out
+        self.argv = ["perf", "record", "-q", "-o", str(out), *args]
+        self.start: datetime | None = None
+        self.stop: datetime | None = None
+
+    @property
+    def command(self) -> str:
+        return shlex.join(self.argv)
+
+    def __enter__(self) -> "Recording":
+        self.proc = subprocess.Popen(self.argv, stderr=subprocess.PIPE, text=True)
+        time.sleep(1)  # perf opens its events before the workload starts
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"perf record exited at once: {self.proc.stderr.read().strip()}")
+        self.start = datetime.now(timezone.utc)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop = datetime.now(timezone.utc)
+        self.proc.send_signal(signal.SIGINT)
+        try:
+            _, err = self.proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise
+        if self.proc.returncode not in (0, -signal.SIGINT) and exc[0] is None:
+            raise RuntimeError(f"perf record failed ({self.proc.returncode}): {err.strip()}")
+
+
+def perf_script(data: Path, out: Path, fields: str | None = None) -> Path:
+    """`perf script --header` text, the form DumpTriage's perf_script_text takes; with `fields`, those fields and no header."""
+    argv = ["perf", "script", "-i", str(data)]
+    argv += ["-F", fields] if fields else ["--header"]
+    with out.open("w") as f:
+        subprocess.run(argv, check=True, stdout=f, stderr=subprocess.DEVNULL)
+    return out
+
+
+def _have(tool: str) -> bool:
+    if shutil.which(tool):
+        return True
+    log.warning("%s is not installed: skipped", tool)
+    return False
+
+
+def fold(script: Path, out: Path) -> Path | None:
+    if not _have("inferno-collapse-perf"):
+        return None
+    # The --header lines are comments to perf, not to every collapser: leave them out.
+    text = "".join(line for line in script.open() if not line.startswith("#"))
+    with out.open("w") as f:
+        subprocess.run(["inferno-collapse-perf", "--all"], input=text, check=True, stdout=f, text=True)
+    return out
+
+
+def flamegraph(folded: Path, out: Path, title: str, countname: str = "samples", colors: str = "rust") -> Path | None:
+    if folded is None or not _have("inferno-flamegraph"):
+        return None
+    with folded.open() as src, out.open("w") as f:
+        subprocess.run(
+            ["inferno-flamegraph", "--title", title, "--countname", countname, "--colors", colors],
+            stdin=src, check=True, stdout=f,
+        )
+    return out
+
+
+def diff_flamegraph(before: Path, after: Path, out: Path, title: str) -> Path | None:
+    """Red where `after` spends more than `before`, blue where less (inferno normalises the two totals)."""
+    if not (_have("inferno-diff-folded") and _have("inferno-flamegraph")):
+        return None
+    diff = subprocess.run(["inferno-diff-folded", "--normalize", str(before), str(after)], check=True, capture_output=True, text=True).stdout
+    with out.open("w") as f:
+        subprocess.run(["inferno-flamegraph", "--title", title], input=diff, check=True, stdout=f, text=True)
+    return out

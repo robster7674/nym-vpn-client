@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Works through a run plan: one line per build, "<ref> <label> [perfrun run arguments...]", blank lines and # comments
+# ignored. label is clean, or plant-<name> to build <ref> with plants/<name>.patch and compare it with that ref's clean run.
+# Each ref's results go to <results>/<ref>/<label>; a report compares each clean ref with the one before it in the plan.
+#
+#   run-plan.sh <repo> <plan-file> <results> [perfrun run arguments for every line...]
+set -euo pipefail
+
+repo=$(realpath "$1") plan=$2 results=$(realpath -m "$3")
+shift 3
+common=("$@")
+here=$(dirname "$(realpath "$0")")
+upload=()
+[[ -n "${DUMPTRIAGE_API_KEY:-}" ]] && upload=(--upload)
+previous="${NYM_PERF_PREVIOUS:-}"
+status=0
+declare -A previous_of=()
+roots=()
+
+while read -r ref label extra; do
+  [[ -z "$ref" || "$ref" == \#* ]] && continue
+  safe_ref=${ref//\//_}
+  root="$results/$safe_ref"
+  bin="$root/bin-$label"
+  plant=""
+  compare=()
+  if [[ "$label" == plant-* ]]; then
+    plant=${label#plant-}
+    compare=(--compare-to "$root/clean")
+  fi
+  echo "=== $ref $label"
+  if ! "$here/build.sh" "$repo" "$ref" "$bin" "$plant"; then
+    echo "build of $ref $label failed" >&2
+    status=1
+    continue
+  fi
+  # shellcheck disable=SC2086 # extra holds the line's own arguments
+  (cd "$here" && NYM_PERF_COMMIT=$(cat "$bin/COMMIT") python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
+    "${compare[@]}" "${upload[@]}" "${common[@]}" $extra) || status=1
+  if [[ "$label" == clean ]]; then
+    previous_of[$root]=$previous
+    roots+=("$root")
+    previous=$root
+  fi
+done < "$plan"
+
+# At the end, so each report has its ref's plant runs too.
+for root in "${roots[@]}"; do
+  prev=${previous_of[$root]}
+  (cd "$here" && python3 -m perfrun report --current "$root" ${prev:+--previous "$prev"}) > /dev/null || status=1
+done
+exit $status

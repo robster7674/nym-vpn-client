@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Builds nym-vpnd and nym-vpnc at a git ref for profiling: release, with full symbols and frame pointers,
+# optionally with a planted regression from plants/. Works for older refs too: the profile is set through
+# environment overrides, not a Cargo profile the ref may not have.
+#
+#   build.sh <repo> <ref> <bin-dir> [plant]
+set -euo pipefail
+
+repo=$(realpath "$1") ref=$2 bin_dir=$3 plant=${4:-}
+here=$(dirname "$(realpath "$0")")
+work=$(mktemp -d)
+trap 'git -C "$repo" worktree remove --force "$work/src" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+git -C "$repo" worktree add --detach -q "$work/src" "$ref"
+if [[ -n "$plant" ]]; then
+  git -C "$work/src" apply --3way "$here/plants/$plant.patch" \
+    || { echo "plant $plant does not apply to $ref: refresh plants/$plant.patch" >&2; exit 2; }
+fi
+
+cd "$work/src"
+./wireguard/build-wireguard-go.sh
+cd nym-vpn-core
+export CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off
+export RUSTFLAGS="${RUSTFLAGS:-} -C force-frame-pointers=yes"
+export CARGO_TARGET_DIR="${NYM_PERF_TARGET_DIR:-$repo/target-perf}"  # shared, so a second build of a ref is incremental
+cargo build --release --locked -p nym-vpnd -p nym-vpnc
+
+mkdir -p "$bin_dir"
+cp "$CARGO_TARGET_DIR/release/nym-vpnd" "$CARGO_TARGET_DIR/release/nym-vpnc" "$bin_dir/"
+git -C "$work/src" rev-parse HEAD > "$bin_dir/COMMIT"
+echo "$plant" > "$bin_dir/PLANT"
