@@ -72,39 +72,44 @@ A plan has one build per line: `<ref> <label> [perfrun run arguments]`. The labe
 
 ## GCP
 
-`gcp/provision.sh` creates the following, all labelled `purpose=nym-perf`. It spends money, so run it only with the
-project owner's go-ahead.
+`gcp/provision.sh` sets up a project of its own. It spends money, so run it only with the project owner's go-ahead.
+Its header lists what the owner sets up first: APIs, the VM service account and the secrets. It creates the following,
+all labelled `purpose=nym-perf`:
 
-- a bucket
-- a runner service account
-- the perf VM (c3-standard-4)
+- a bucket (90-day lifecycle)
+- the perf VM: n2-standard-4 with a 60 GB standard disk, small because a stopped VM costs only its disk
 - an iperf3 server VM (e2-small, authenticated clients only). The perf VM starts it for each run, looks up its address
-  (which changes at every start) and stops it at the end; it powers itself off after 24 hours at the latest.
+  (which changes at every start) and stops it at the end; it powers itself off after 48 hours at the latest.
 - a firewall rule for iperf3, which has to be open to the internet because test traffic arrives from Nym exit gateways
-- a Cloud Scheduler job that starts the perf VM on Mondays at 03:00 UTC
+- a Cloud Scheduler job that starts the perf VM on Mondays at 03:00 UTC, created paused
 
 `gcp/startup.sh` runs at every boot of the perf VM:
 
-1. Installs the toolchains (once), and perf for the running kernel (every boot, since kernels change between boots).
+1. Installs packages and rustup (once), and perf for the running kernel (every boot, since kernels change between boots).
 2. Reads the secrets.
 3. Runs the plan named in the `nym-perf-plan` metadata. Its first clean ref is compared with the last clean ref of the
    newest earlier run in the bucket.
-4. Copies the results to the bucket, deletes them from the VM's disk and powers the VM off.
+4. Copies the results to the bucket and deletes them from the VM's disk.
+5. Copies the boot's log to the bucket (`logs/`) and powers the VM off, whether the run succeeded or not.
 
 With `nym-perf-plan=prepare`, it runs the self-test and builds every line of `plans/trial.txt` without connecting, so
 everything is ready before a test account exists.
 
+`develop` here is this fork's develop, which is kept in sync with upstream; release tags come from upstream.
+
 ## DumpTriage
 
-Uploading needs `DUMPTRIAGE_API_KEY`, an upload-scope key; the optional `DUMPTRIAGE_API_URL` sets the address. Each
-upload sends `oncpu.perf-script.txt` (trace type `perf_script_text`) and a `manifest.json` (trigger type `schedule`,
-tool `perf`). Each scenario has its own `hostToken`, so the service's automatic baseline for a scenario is its previous
-upload.
+Uploading needs `DUMPTRIAGE_API_KEY`; the optional `DUMPTRIAGE_API_URL` sets the address. Each upload sends
+`oncpu.perf-script.txt` (trace type `perf_script_text`) and a `manifest.json` (trigger type `schedule`, tool `perf`).
+Each scenario has its own `hostToken`, so the service's automatic baseline for a scenario is its previous upload.
 
 - **Uploaded:** repeat 1 of every clean scenario. Repeat 2 goes up under `-control`, and planted runs under `-plant-<name>`.
-- **Comparisons:** these need a full-scope key, so `dumptriage.json` lists them as pending. `perfrun compare --results <dir>`
-  makes them with `DUMPTRIAGE_COMPARE_KEY`; the runner does it right away if that key is set.
-- **Not uploaded:** off-CPU stacks, because the service doesn't take them yet. `perfrun upload` can send a finished run later.
+- **Comparisons:** these need a full-scope key. Without one, `dumptriage.json` lists them as pending, and
+  `perfrun compare --results <dir>` makes them later with `DUMPTRIAGE_COMPARE_KEY`. The VM uses its one full-scope
+  key for both.
+- **Not uploaded:** off-CPU stacks, because the service doesn't take them yet.
+- **Refused uploads** (for example while the service has traces turned off) are listed under `errors`; `perfrun upload`
+  sends a finished run again from its folder.
 
 ## Secrets on the VM
 

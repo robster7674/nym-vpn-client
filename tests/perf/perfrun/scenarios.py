@@ -298,9 +298,9 @@ def run_scenarios(cfg: Config, names: list[str], repeats: int | None) -> list[di
                 try:
                     records.append(run.finish())
                 except Exception as exc:
+                    # The measurements stand; only the profiles are missing, so the repeat is not counted as failed.
                     log.error("%s #%d: processing the recordings failed: %s", name, i, exc)
-                    failed = "; ".join(filter(None, [run.metrics.get("failed"), f"processing: {exc}"]))
-                    records.append({"scenario": name, "repeat": i, "metrics": {**run.metrics, "failed": failed}, "recordings": {}})
+                    records.append({"scenario": name, "repeat": i, "metrics": run.metrics, "recordings": {}, "processing_error": str(exc)})
                 if daemon.proc.poll() is not None:
                     break
     finally:

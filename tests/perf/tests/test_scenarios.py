@@ -39,8 +39,8 @@ class RunScenariosTest(unittest.TestCase):
                 mock.patch.object(scenarios.Run, "finish", side_effect=[RuntimeError("perf script failed"), {"repeat": 1}, {"repeat": 2}]):
             records = run_scenarios(Config(bin_dir=Path(d), out=Path(d)), ["a", "b"], None)
         self.assertEqual(len(records), 3)
-        self.assertIn("processing: perf script failed", records[0]["metrics"]["failed"])
-        self.assertIn("not iperf3 JSON", records[0]["metrics"]["failed"])  # the scenario's own error is kept too
+        self.assertEqual(records[0]["processing_error"], "perf script failed")
+        self.assertIn("not iperf3 JSON", records[0]["metrics"]["failed"])
 
     def test_daemon_that_does_not_restart_ends_the_run_with_records_kept(self):
         class Dying(FakeDaemon):

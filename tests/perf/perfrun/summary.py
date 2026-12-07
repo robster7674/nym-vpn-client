@@ -13,8 +13,9 @@ HIGHER_IS_BETTER = {"mbps"}
 NOT_COMPARED = {"wall_s", "rss_kib_start", "rss_kib_end", "fds_start", "fds_end", "threads_end"}
 ALPHA = 0.05
 MIN_EFFECT_PCT = 5.0
-# Below this many repeats a test says nothing; a scenario run that few times (idle, churn) needs a large change instead.
-MIN_REPEATS, FEW_REPEATS_EFFECT_PCT = 3, 20.0
+# Below 4 repeats on either side the exact test cannot reach p < 0.05 (3 and 3 gives at best 0.10), so a scenario run
+# that few times (idle, churn, or repeats lost to failures) needs a large change instead.
+MIN_REPEATS, FEW_REPEATS_EFFECT_PCT = 4, 20.0
 _EXACT_LIMIT = 20_000
 
 
@@ -77,11 +78,13 @@ def compare(previous: dict, current: dict) -> list[dict]:
             diff = now["median"] - before["median"]
             change = diff / abs(before["median"]) * 100 if before["median"] else None
             p = None
-            if min(before["n"], now["n"]) >= MIN_REPEATS and before.get("values") and now.get("values"):
+            if change is None:
+                significant = True  # a median that leaves 0 (failures, loss) always counts
+            elif min(before["n"], now["n"]) >= MIN_REPEATS and before.get("values") and now.get("values"):
                 p = mann_whitney_p(before["values"], now["values"])
-                significant = p < ALPHA and (change is None or abs(change) >= MIN_EFFECT_PCT)
+                significant = p < ALPHA and abs(change) >= MIN_EFFECT_PCT
             else:
-                significant = change is None or abs(change) >= FEW_REPEATS_EFFECT_PCT
+                significant = abs(change) >= FEW_REPEATS_EFFECT_PCT
             worse = diff < 0 if metric in HIGHER_IS_BETTER else diff > 0
             rows.append({
                 "scenario": scenario,

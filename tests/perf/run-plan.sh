@@ -14,7 +14,7 @@ upload=()
 [[ -n "${DUMPTRIAGE_API_KEY:-}" ]] && upload=(--upload)
 previous="${NYM_PERF_PREVIOUS:-}"
 status=0
-declare -A previous_of=()
+declare -A previous_of=() clean_failed=()
 roots=()
 
 while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without a newline
@@ -25,6 +25,10 @@ while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without
   plant=""
   compare=()
   if [[ "$label" == plant-* ]]; then
+    if [[ -n "${clean_failed[$root]:-}" ]]; then
+      echo "skipping $ref $label: its clean run failed, so there is nothing to compare it with" >&2
+      continue
+    fi
     plant=${label#plant-}
     compare=(--compare-to "$root/clean")
   fi
@@ -33,6 +37,7 @@ while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without
   if ! "$here/build.sh" "$repo" "$ref" "$bin" "$plant" < /dev/null; then
     echo "build of $ref $label failed" >&2
     status=1
+    [[ "$label" == clean ]] && clean_failed[$root]=1
     continue
   fi
   ok=1
@@ -40,7 +45,9 @@ while read -r ref label extra || [[ -n "$ref" ]]; do  # also a last line without
   (cd "$here" && python3 -m perfrun run --bin-dir "$bin" --out "$root" --label "$label" \
     "${compare[@]}" "${upload[@]}" "${common[@]}" $extra < /dev/null) || { status=1; ok=0; }
   # A clean run that produced nothing is no one's baseline: the next ref compares with the one before.
-  if [[ "$label" == clean && $ok == 1 && -f "$root/clean/summary.json" ]]; then
+  if [[ "$label" == clean ]] && [[ $ok == 0 || ! -f "$root/clean/summary.json" ]]; then
+    clean_failed[$root]=1
+  elif [[ "$label" == clean ]]; then
     previous_of[$root]=$previous
     roots+=("$root")
     echo "$safe_ref" >> "$results/clean-order.txt"  # plan order, for the next run to find this run's last clean ref

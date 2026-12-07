@@ -5,10 +5,13 @@
 #
 # Metadata: nym-perf-bucket (gs://...), nym-perf-plan (a plans/ file name or a gs:// URL, default weekly.txt; "prepare"
 # checks perf and builds every line of plans/trial.txt without connecting, so no test account is needed yet),
-# nym-perf-iperf-instance (the iperf3 server VM in this zone, optional: started here, stopped at the end). Secrets: nym-perf-mnemonic, and optional nym-perf-iperf-password,
-# nym-perf-iperf-public-key, nym-perf-dumptriage-key, nym-perf-dumptriage-compare-key.
+# nym-perf-iperf-instance (the iperf3 server VM in this zone, optional: started here, stopped at the end).
+# Secrets: nym-perf-mnemonic; optional nym-perf-iperf-password with nym-perf-iperf-public-key (throughput is skipped
+# without them), nym-perf-dumptriage-key (full scope: uploads and comparisons).
 set -euo pipefail
-exec > >(tee -a /var/log/nym-perf.log) 2>&1
+STAMP=$(date -u +%Y-%m-%dT%H%M)
+LOG=/var/log/nym-perf-$STAMP.log  # one per boot, so each run's log in the bucket is its own
+exec > >(tee "$LOG") 2>&1
 
 [[ -e /etc/nym-perf/hold ]] && { echo "held: not running"; exit 0; }
 
@@ -21,10 +24,14 @@ IPERF_INSTANCE=$(meta nym-perf-iperf-instance)
 ZONE=$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/zone | sed 's|.*/||')
 HOME_DIR=/opt/nym-perf
 REPO=$HOME_DIR/src
-export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:/usr/local/go/bin:$PATH
+export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:$PATH
 
 finish() {
-  # The iperf3 server lives as long as the run; its own 24 h cap is only a safety net.
+  # Whatever happened, the boot's log reaches the bucket, the iperf3 server stops (its own 48 h cap is only a safety
+  # net) and the VM powers off: a stuck VM is what would spend the budget.
+  if [[ -n "$BUCKET" ]]; then
+    gcloud storage cp "$LOG" "$BUCKET/logs/" || true
+  fi
   if [[ -n "$IPERF_INSTANCE" ]]; then
     gcloud compute instances stop "$IPERF_INSTANCE" --zone "$ZONE" --async || true
   fi
@@ -32,8 +39,7 @@ finish() {
 }
 trap finish EXIT
 
-# Packages and the repo, once. Toolchain versions follow the repo's .env at every boot (below), and build.sh installs
-# each ref's own Rust.
+# Packages and the repo, once. build.sh installs each ref's own Rust and Go; develop's Rust is the default, for inferno.
 if [[ ! -e $HOME_DIR/.provisioned ]]; then
   apt-get update
   apt-get install -y build-essential git curl jq iperf3 protobuf-compiler pkg-config \
@@ -54,16 +60,12 @@ git -C $REPO fetch -q origin
 git -C $REPO fetch -q --tags upstream
 git -C $REPO checkout -q --detach origin/develop  # the harness itself always runs from develop
 
-eval "$(grep -E '^(RUST_VERSION|GOLANG_VERSION)=' $REPO/.env)"
+eval "$(grep -E '^RUST_VERSION=' $REPO/.env)"
 rustup toolchain install --profile minimal "$RUST_VERSION" && rustup default "$RUST_VERSION"
-if [[ "$(head -1 /usr/local/go/VERSION 2>/dev/null)" != "go$GOLANG_VERSION" ]]; then
-  rm -rf /usr/local/go
-  curl -sSfL "https://go.dev/dl/go${GOLANG_VERSION}.linux-$(dpkg --print-architecture).tar.gz" | tar -xz -C /usr/local
-fi
 command -v inferno-flamegraph >/dev/null || cargo install --locked inferno@0.12.8
 
 if [[ "$PLAN" == prepare ]]; then
-  out=$HOME_DIR/results/prepare-$(date -u +%Y-%m-%dT%H%M)
+  out=$HOME_DIR/results/prepare-$STAMP
   mkdir -p "$out"
   (cd $REPO/tests/perf && python3 -m perfrun self-test --out "$out/self-test")
   while read -r ref label _ || [[ -n "$ref" ]]; do
@@ -73,7 +75,6 @@ if [[ "$PLAN" == prepare ]]; then
     NYM_PERF_TARGET_DIR=$HOME_DIR/target $REPO/tests/perf/build.sh $REPO "$ref" "$out/bin-${ref//\//_}-$label" "$plant" \
       < /dev/null && echo "built $ref $label" || echo "BUILD FAILED $ref $label"
   done < $REPO/tests/perf/plans/trial.txt
-  cp /var/log/nym-perf.log "$out/"
   gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*' "$out" "$BUCKET/prepare/$(basename "$out")" && rm -rf "$out"
   exit 0
 fi
@@ -87,7 +88,7 @@ esac
 export NYM_PERF_MNEMONIC DUMPTRIAGE_API_KEY DUMPTRIAGE_COMPARE_KEY IPERF3_PASSWORD
 NYM_PERF_MNEMONIC=$(secret nym-perf-mnemonic)
 DUMPTRIAGE_API_KEY=$(secret nym-perf-dumptriage-key)
-DUMPTRIAGE_COMPARE_KEY=$(secret nym-perf-dumptriage-compare-key)
+DUMPTRIAGE_COMPARE_KEY=$DUMPTRIAGE_API_KEY  # a full-scope key; with an upload-scope one the comparisons stay pending
 IPERF3_PASSWORD=$(secret nym-perf-iperf-password)
 [[ -n "$DUMPTRIAGE_API_KEY" ]] || unset DUMPTRIAGE_API_KEY
 [[ -n "$DUMPTRIAGE_COMPARE_KEY" ]] || unset DUMPTRIAGE_COMPARE_KEY
@@ -114,18 +115,19 @@ if [[ -n "$IPERF_INSTANCE" ]]; then
   elif [[ -z "$IPERF3_PASSWORD" ]]; then
     echo "WARNING: no nym-perf-iperf-password secret: throughput skipped"
     IPERF_SERVER=""
+  elif ! secret nym-perf-iperf-public-key > $HOME_DIR/iperf-public.pem || [[ ! -s $HOME_DIR/iperf-public.pem ]]; then
+    echo "WARNING: no nym-perf-iperf-public-key secret: throughput skipped"
+    IPERF_SERVER=""
   fi
 fi
 if [[ -n "$IPERF_SERVER" ]]; then
-  secret nym-perf-iperf-public-key > $HOME_DIR/iperf-public.pem
   iperf=(--iperf-server "$IPERF_SERVER" --iperf-arg=--username --iperf-arg=nym-perf
          --iperf-arg=--rsa-public-key-path "--iperf-arg=$HOME_DIR/iperf-public.pem")
 fi
 
 # The newest earlier run with a clean result, for this run's report to compare with: only its summaries and folded
 # stacks are fetched, the recordings and binaries stay in the bucket.
-stamp=$(date -u +%Y-%m-%dT%H%M)
-results=$HOME_DIR/results/$stamp
+results=$HOME_DIR/results/$STAMP
 previous=""
 rm -rf $HOME_DIR/previous
 while read -r earlier; do
@@ -147,7 +149,7 @@ status=0
 mkdir -p "$results"
 NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
-cp /var/log/nym-perf.log "$results/" || true
+cp "$LOG" "$results/" || true
 # The bucket keeps the results; the VM's disk keeps only the build cache.
-gcloud storage rsync -r "$results" "$BUCKET/results/$stamp" && rm -rf "$results"
-echo "run plan finished with $status; results in $BUCKET/results/$stamp"
+gcloud storage rsync -r "$results" "$BUCKET/results/$STAMP" && rm -rf "$results"
+echo "run plan finished with $status; results in $BUCKET/results/$STAMP"

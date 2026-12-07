@@ -18,6 +18,12 @@ class SummaryTest(unittest.TestCase):
     def test_mann_whitney_exact(self):
         self.assertAlmostEqual(mann_whitney_p([1, 2, 3, 4, 5], [6, 7, 8, 9, 10]), 2 / 252)
         self.assertEqual(mann_whitney_p([1, 2, 3], [1, 2, 3]), 1.0)
+        self.assertAlmostEqual(mann_whitney_p([1, 2, 3, 4], [5, 6, 7, 8]), 2 / 70)
+
+    def test_three_repeats_fall_back_to_the_large_change_rule(self):
+        # 3 against 3 can never reach p < 0.05, so the test is not used.
+        [row] = compare({"c": {"connect_s": s(3, 3.1, 3.2)}}, {"c": {"connect_s": s(6, 6.1, 6.2)}})
+        self.assertEqual((row["p"], row["flag"]), (None, "worse"))
 
     def test_consistent_shift_in_noisy_scenario_is_caught(self):
         # Mixnet connects: a range of 83% of the median, and a planted +1.5 s on every repeat.
@@ -44,8 +50,8 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(row["flag"], "")  # p is small, but 2% is under the effect floor
 
     def test_change_from_zero_is_flagged(self):
-        prev = {"c": {"churn_failures": s(0), "ping_loss_pct": s(0, 0, 0)}}
-        cur = {"c": {"churn_failures": s(10), "ping_loss_pct": s(0, 0, 0)}}
+        prev = {"c": {"churn_failures": s(0), "ping_loss_pct": s(0, 0, 0, 0, 0)}}
+        cur = {"c": {"churn_failures": s(10), "ping_loss_pct": s(0, 0, 0, 0, 0)}}
         [row] = compare(prev, cur)
         self.assertEqual((row["metric"], row["change_pct"], row["flag"]), ("churn_failures", None, "worse"))
         self.assertIn("from 0", markdown([row]))
@@ -56,7 +62,7 @@ class SummaryTest(unittest.TestCase):
 
     def test_state_metrics_are_not_compared(self):
         prev = {"c": {"fds_start": s(10, 10, 10), "fds_growth": s(0, 0, 0)}}
-        cur = {"c": {"fds_start": s(40, 40, 40), "fds_growth": s(3, 3, 3)}}
+        cur = {"c": {"fds_start": s(40, 40, 40), "fds_growth": s(3, 3, 3)}}  # from 0: flagged without a test
         self.assertEqual([r["metric"] for r in compare(prev, cur)], ["fds_growth"])
 
     def test_scenario_without_results_is_flagged_missing(self):
