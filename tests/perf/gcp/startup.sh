@@ -27,6 +27,10 @@ REPO=$HOME_DIR/src
 REPO_URL=$(meta nym-perf-repo)
 REPO_URL=${REPO_URL:-https://github.com/robster7674/nym-vpn-client.git}  # the harness and "origin" refs come from here
 export HOME=/root CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/root/.cargo/bin:$PATH
+# No one answers package prompts here (iperf3 asks whether to run as a daemon, needrestart which services to restart):
+# take the defaults, and finish whatever an interrupted earlier boot left half-configured.
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+dpkg --configure -a
 
 finish() {
   rm -f "${SECRETS:-/nonexistent}"

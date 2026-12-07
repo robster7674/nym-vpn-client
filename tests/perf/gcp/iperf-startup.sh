@@ -7,6 +7,9 @@ set -euo pipefail
 # First, so that no later failure can leave an internet-facing VM running.
 shutdown -h +2880 "iperf3 server: 48 hours are up"
 umask 077
+# No one answers package prompts here (iperf3 asks whether to run as a daemon): take the defaults.
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+dpkg --configure -a
 secret() { gcloud secrets versions access latest --secret "$1"; }
 
 # Reachable from the internet before any credential check, so always the latest packaged iperf3.
