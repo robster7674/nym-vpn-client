@@ -46,6 +46,9 @@ class OffCpuTest(unittest.TestCase):
         )
         self.assertEqual(fold_offcpu(script, pid=900), {"python3;do_nanosleep;[wait:S]": 50000})
 
+    def test_lines_as_they_stream(self):
+        self.assertEqual(fold_offcpu(iter(SCRIPT.splitlines(keepends=True)), pid=100), fold_offcpu(SCRIPT, pid=100))
+
     def test_format(self):
         self.assertEqual(format_folded({"a;b": 3, "c": 0}), "a;b 3\n")
 

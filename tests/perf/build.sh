@@ -38,7 +38,14 @@ fi
 cd nym-vpn-core
 export CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off
 export RUSTFLAGS="${RUSTFLAGS:-} -C force-frame-pointers=yes"
-export CARGO_TARGET_DIR="${NYM_PERF_TARGET_DIR:-$repo/target-perf}"  # shared, so a second build of a ref is incremental
+# Shared between builds: each ref is a fresh checkout, so its own crates rebuild, but dependencies built with the same
+# toolchain are reused. Cleared when the disk runs low, since every toolchain leaves its own artifacts.
+export CARGO_TARGET_DIR="${NYM_PERF_TARGET_DIR:-$HOME/.cache/nym-perf-target}"
+mkdir -p "$CARGO_TARGET_DIR"
+if (( $(df --output=avail -k "$CARGO_TARGET_DIR" | tail -1) < 20 * 1024 * 1024 )); then
+  echo "under 20 GB free: clearing $CARGO_TARGET_DIR"
+  rm -rf "${CARGO_TARGET_DIR:?}"/*
+fi
 cargo build --release --locked -p nym-vpnd -p nym-vpnc
 
 mkdir -p "$bin_dir"

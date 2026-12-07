@@ -66,7 +66,7 @@ A plan has one build per line: `<ref> <label> [perfrun run arguments]`. The labe
 
 | Plan | Contents |
 |---|---|
-| `plans/smoke.txt` | One short pass over every scenario, to shake out problems before a long plan. |
+| `plans/smoke.txt` | One short pass over every scenario, to shake out problems before a long plan. Its results (and those of any custom plan) go to `adhoc/` in the bucket, so they are never a weekly baseline. |
 | `plans/weekly.txt` | `develop`, plus its two planted regressions. |
 | `plans/trial.txt` | The last five releases oldest first, then `develop` and its plants. Meant for a test account that only lasts a few days: one pass gives a release-to-release series without waiting for weeks. |
 

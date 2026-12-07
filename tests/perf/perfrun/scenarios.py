@@ -140,11 +140,11 @@ class Run:
             folded = capture.fold(script, self.dir / "oncpu.folded")
             capture.flamegraph(folded, self.dir / "oncpu.svg", f"{title}: on CPU")
         if "offcpu" in self.recordings and (self.dir / "offcpu.data").exists():
-            script = capture.perf_script(self.dir / "offcpu.data", self.dir / "offcpu.perf-script.txt", capture.OFFCPU_SCRIPT_FIELDS)
+            # System-wide and large: folded as it streams, not written out; offcpu.data stays for a re-run.
+            lines = capture.perf_script_lines(self.dir / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS)
             folded = self.dir / "offcpu.folded"
-            folded.write_text(offcpu.format_folded(offcpu.fold_offcpu(script.read_text(errors="replace"), self.pid)))
+            folded.write_text(offcpu.format_folded(offcpu.fold_offcpu(lines, self.pid)))
             capture.flamegraph(folded, self.dir / "offcpu.svg", f"{title}: off CPU", countname="us", colors="io")
-            script.unlink()  # system-wide and large; offcpu.data stays for a re-run
         recs = {
             name: {"command": r.command, "start": r.start.isoformat(), "stop": r.stop.isoformat()}
             for name, r in self.recordings.items() if r.start and r.stop

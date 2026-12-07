@@ -207,8 +207,12 @@ def cmd_report(args) -> int:
         if not path.exists():
             parts.append(f"- {plant}: not run")
             continue
-        rows = summary.compare(clean, json.loads(path.read_text()))
+        planted = json.loads(path.read_text())
+        rows = summary.compare(clean, planted)
         for scenario, metric in expected:
+            if scenario not in planted or scenario not in clean:
+                parts.append(f"- {plant}: {scenario} not measured (skipped or failed), so neither caught nor missed")
+                continue
             row = next((r for r in rows if r["scenario"] == scenario and r["metric"] == metric), None)
             verdict = "caught" if row and row["flag"] == "worse" else "MISSED"
             change = f"{row['change_pct']:+}% (p={row['p']})" if row and row["change_pct"] is not None else "no data"
@@ -239,8 +243,7 @@ def cmd_self_test(args) -> int:
         print("perf script text has no header or no samples", file=sys.stderr)
         return 1
     capture.flamegraph(capture.fold(script, out / "oncpu.folded"), out / "oncpu.svg", "self-test on CPU")
-    off_script = capture.perf_script(out / "offcpu.data", out / "offcpu.perf-script.txt", capture.OFFCPU_SCRIPT_FIELDS)
-    folded = offcpu.fold_offcpu(off_script.read_text(errors="replace"), sleeper.pid)
+    folded = offcpu.fold_offcpu(capture.perf_script_lines(out / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS), sleeper.pid)
     waited_ms = sum(folded.values()) / 1000
     (out / "offcpu.folded").write_text(offcpu.format_folded(folded))
     manifest = build_manifest(

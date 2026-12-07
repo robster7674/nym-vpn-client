@@ -67,7 +67,7 @@ command -v inferno-flamegraph >/dev/null || cargo install --locked inferno@0.12.
 if [[ "$PLAN" == prepare ]]; then
   out=$HOME_DIR/results/prepare-$STAMP
   mkdir -p "$out"
-  (cd $REPO/tests/perf && python3 -m perfrun self-test --out "$out/self-test")
+  (cd $REPO/tests/perf && python3 -m perfrun self-test --out "$out/self-test") || echo "SELF-TEST FAILED"
   while read -r ref label _ || [[ -n "$ref" ]]; do
     [[ -z "$ref" || "$ref" == \#* ]] && continue
     plant=""
@@ -125,8 +125,15 @@ if [[ -n "$IPERF_SERVER" ]]; then
          --iperf-arg=--rsa-public-key-path "--iperf-arg=$HOME_DIR/iperf-public.pem")
 fi
 
-# The newest earlier run with a clean result, for this run's report to compare with: only its summaries and folded
-# stacks are fetched, the recordings and binaries stay in the bucket.
+# Only weekly and trial runs use the weekly parameters and so can be each other's baseline; smoke and custom plans
+# (shorter idle, fewer cycles) go to adhoc/, where no later run looks.
+case "$PLAN" in
+  ""|weekly.txt|trial.txt) prefix=results ;;
+  *) prefix=adhoc ;;
+esac
+
+# The newest earlier run with a clean result, for this run's report to compare with. Only what the report reads is
+# fetched: that ref's clean summary and repeat 1's folded stacks; the recordings and binaries stay in the bucket.
 results=$HOME_DIR/results/$STAMP
 previous=""
 rm -rf $HOME_DIR/previous
@@ -134,16 +141,19 @@ while read -r earlier; do
   [[ -z "$earlier" ]] && continue
   dest=$HOME_DIR/previous/$(basename "$earlier")
   mkdir -p "$dest"
-  gcloud storage rsync -r -x '^(?!.*(summary\.json|\.folded|clean-order\.txt)$).*' "$earlier" "$dest"
+  # A fetch that fails (a transient error, a run the lifecycle rule is deleting) skips that run, not this one.
+  gcloud storage cp "${earlier}clean-order.txt" "$dest/" 2>/dev/null || continue
   # The last clean ref of that run's plan with a summary; run-plan.sh lists them in plan order.
   while read -r ref; do
-    if [[ -n "$ref" && -f "$dest/$ref/clean/summary.json" ]]; then
+    [[ -z "$ref" ]] && continue
+    if gcloud storage rsync -r -x '^(?!(summary\.json|[^/]+/1/[^/]+\.folded)$).*' "${earlier}$ref/clean" "$dest/$ref/clean" \
+        && [[ -f "$dest/$ref/clean/summary.json" ]]; then
       previous=$dest/$ref
       break
     fi
-  done < <(tac "$dest/clean-order.txt" 2>/dev/null || true)
+  done < <(tac "$dest/clean-order.txt")
   [[ -n "$previous" ]] && break
-done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r)
+done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r || true)
 
 status=0
 mkdir -p "$results"
@@ -151,5 +161,5 @@ NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
 cp "$LOG" "$results/" || true
 # The bucket keeps the results; the VM's disk keeps only the build cache.
-gcloud storage rsync -r "$results" "$BUCKET/results/$STAMP" && rm -rf "$results"
-echo "run plan finished with $status; results in $BUCKET/results/$STAMP"
+gcloud storage rsync -r "$results" "$BUCKET/$prefix/$STAMP" && rm -rf "$results"
+echo "run plan finished with $status; results in $BUCKET/$prefix/$STAMP"

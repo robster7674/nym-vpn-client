@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 from datetime import datetime, timezone
+from collections.abc import Iterator
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -29,11 +30,24 @@ def offcpu_args() -> list[str]:
     return ["-e", "sched:sched_switch", "-g", "-a"]
 
 
+def perf_script_lines(data: Path, fields: str) -> Iterator[str]:
+    """`perf script -F <fields>` output, line by line, without keeping it: for the large system-wide recordings."""
+    proc = subprocess.Popen(["perf", "script", "-i", str(data), "-F", fields], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+    try:
+        yield from proc.stdout
+    finally:
+        proc.stdout.close()
+        if proc.wait() != 0:
+            raise RuntimeError(f"perf script -i {data} exited with {proc.returncode}")
+
+
 class Recording:
     """`perf record` for the length of a `with` block, stopped with SIGINT as perf expects."""
 
     def __init__(self, out: Path, args: list[str]):
         self.out = out
+        # perf's own messages go to a file: a pipe nobody reads during a long recording would fill and stall perf.
+        self.log = out.with_suffix(".perf.log")
         self.argv = ["perf", "record", "-q", "-o", str(out), *args]
         self.start: datetime | None = None
         self.stop: datetime | None = None
@@ -43,10 +57,11 @@ class Recording:
         return shlex.join(self.argv)
 
     def __enter__(self) -> "Recording":
-        self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        with self.log.open("w") as log_file:
+            self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stderr=log_file)
         time.sleep(1)  # perf opens its events before the workload starts
         if self.proc.poll() is not None:
-            raise RuntimeError(f"perf record exited at once: {self.proc.stderr.read().strip()}")
+            raise RuntimeError(f"perf record exited at once: {self.log.read_text().strip()}")
         self.start = datetime.now(timezone.utc)
         return self
 
@@ -54,12 +69,12 @@ class Recording:
         self.stop = datetime.now(timezone.utc)
         self.proc.send_signal(signal.SIGINT)
         try:
-            _, err = self.proc.communicate(timeout=120)
+            self.proc.wait(timeout=120)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             raise
         if self.proc.returncode not in (0, -signal.SIGINT) and exc[0] is None:
-            raise RuntimeError(f"perf record failed ({self.proc.returncode}): {err.strip()}")
+            raise RuntimeError(f"perf record failed ({self.proc.returncode}): {self.log.read_text().strip()[-2000:]}")
 
 
 def perf_script(data: Path, out: Path, fields: str | None = None) -> Path:
