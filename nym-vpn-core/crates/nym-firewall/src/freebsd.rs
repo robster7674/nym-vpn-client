@@ -19,6 +19,9 @@
 //! killed, so that connections it still allows, such as the tunnel and LAN traffic when LAN access
 //! is allowed, are not interrupted.
 //!
+//! What this module changed outside the anchor (a replaced main ruleset, pf enabled) is also
+//! written to a state file in `/var/run`, so that a daemon started after a crash can undo it.
+//!
 //! Not supported yet: split tunnelling.
 
 use std::{
@@ -26,6 +29,7 @@ use std::{
     fmt::Write as _,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -40,6 +44,9 @@ use super::{
 const ANCHOR_NAME: &str = "nym";
 const PFCTL: &str = "/sbin/pfctl";
 const KLDLOAD: &str = "/sbin/kldload";
+/// Records what has to be undone outside the anchor. `/var/run` is emptied at boot, when pf
+/// starts from its configuration again anyway.
+const STATE_FILE: &str = "/var/run/nym-vpnd.pf";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -64,6 +71,41 @@ pub struct Firewall {
     pf_was_enabled: Option<bool>,
     /// Whether the main ruleset was replaced because it did not reference the anchor.
     replaced_main_ruleset: bool,
+    state_file: PathBuf,
+}
+
+/// What a firewall changed outside the anchor, as kept in the state file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Changes {
+    replaced_main_ruleset: bool,
+    enabled_pf: bool,
+}
+
+impl Changes {
+    fn to_file_contents(self) -> String {
+        format!(
+            "replaced_main_ruleset={}\nenabled_pf={}\n",
+            u8::from(self.replaced_main_ruleset),
+            u8::from(self.enabled_pf)
+        )
+    }
+
+    fn from_file_contents(contents: &str) -> Self {
+        let flag = |name: &str| {
+            contents
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .any(|(key, value)| key.trim() == name && value.trim() == "1")
+        };
+        Changes {
+            replaced_main_ruleset: flag("replaced_main_ruleset"),
+            enabled_pf: flag("enabled_pf"),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self == Changes::default()
+    }
 }
 
 impl Firewall {
@@ -72,6 +114,10 @@ impl Firewall {
     }
 
     pub fn new() -> Result<Self> {
+        Self::with_state_file(PathBuf::from(STATE_FILE))
+    }
+
+    fn with_state_file(state_file: PathBuf) -> Result<Self> {
         // Loading the module fails if it is already loaded or compiled in, which is fine.
         let _ = Command::new(KLDLOAD)
             .args(["-n", "pf"])
@@ -94,10 +140,32 @@ impl Firewall {
             }
         }
 
+        undo_changes_of_a_crashed_daemon(&state_file);
+
         Ok(Firewall {
             pf_was_enabled: None,
             replaced_main_ruleset: false,
+            state_file,
         })
+    }
+
+    fn changes(&self) -> Changes {
+        Changes {
+            replaced_main_ruleset: self.replaced_main_ruleset,
+            enabled_pf: self.pf_was_enabled == Some(false),
+        }
+    }
+
+    fn save_changes(&self) {
+        let changes = self.changes();
+        let result = if changes.is_empty() {
+            remove_state_file(&self.state_file)
+        } else {
+            std::fs::write(&self.state_file, changes.to_file_contents())
+        };
+        if let Err(error) = result {
+            tracing::warn!("Failed to update {}: {error}", self.state_file.display());
+        }
     }
 
     pub fn apply_policy(&mut self, policy: FirewallPolicy) -> Result<()> {
@@ -118,6 +186,8 @@ impl Firewall {
             self.replaced_main_ruleset = true;
         }
         pfctl_load(&["-a", ANCHOR_NAME], &generate_rules(&policy))?;
+        // Saved before pf is enabled, so a crash right after still finds it.
+        self.save_changes();
         enable()?;
 
         // States that were approved by an earlier policy would otherwise stay valid.
@@ -136,15 +206,88 @@ impl Firewall {
         let replaced_main_ruleset = std::mem::take(&mut self.replaced_main_ruleset);
         let pf_was_enabled = self.pf_was_enabled.take();
 
-        if replaced_main_ruleset {
-            // The main ruleset was empty or inactive before, so it is emptied again.
-            pfctl_load(&[], "")?;
-        }
-        if pf_was_enabled == Some(false) {
-            pfctl(&["-d"])?;
+        // Every step runs even if one fails; the first error is returned.
+        let empty = if replaced_main_ruleset {
+            // The main ruleset was empty before, so it is emptied again.
+            pfctl_load(&[], "")
+        } else {
+            Ok(())
+        };
+        let disabled = if pf_was_enabled == Some(false) {
+            disable()
+        } else {
+            Ok(())
+        };
+        // On failure the state file stays, so that the next daemon tries again.
+        empty.and(disabled)?;
+        if let Err(error) = remove_state_file(&self.state_file) {
+            tracing::warn!("Failed to remove {}: {error}", self.state_file.display());
         }
         Ok(())
     }
+}
+
+fn remove_state_file(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Undoes what a daemon that crashed or was killed changed outside the anchor.
+///
+/// The main ruleset is emptied only if it is still the one this module loads: an administrator
+/// may have loaded their own since.
+fn undo_changes_of_a_crashed_daemon(state_file: &Path) {
+    let changes = match std::fs::read_to_string(state_file) {
+        Ok(contents) => Changes::from_file_contents(&contents),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!("Failed to read {}: {error}", state_file.display());
+            return;
+        }
+    };
+    tracing::warn!("Undoing pf changes left by an earlier daemon: {changes:?}");
+
+    // If an administrator loaded a ruleset of their own since, pf is theirs again: neither the
+    // ruleset nor the enabled state is touched.
+    let ruleset_is_ours = match pfctl(&["-s", "rules"]) {
+        Ok(rules) => rules_are_only_ours(&rules),
+        Err(error) => {
+            tracing::error!("Failed to read the pf ruleset: {error}");
+            false
+        }
+    };
+    if !ruleset_is_ours {
+        tracing::info!("The pf ruleset changed since, leaving pf as it is");
+    } else {
+        if changes.replaced_main_ruleset
+            && let Err(error) = pfctl_load(&[], "")
+        {
+            tracing::error!("Failed to empty the pf ruleset: {error}");
+        }
+        if changes.enabled_pf
+            && let Err(error) = disable()
+        {
+            tracing::error!("Failed to disable pf: {error}");
+        }
+    }
+    if let Err(error) = remove_state_file(state_file) {
+        tracing::warn!("Failed to remove {}: {error}", state_file.display());
+    }
+}
+
+/// Whether `pfctl -s rules` shows only the main ruleset from [`main_ruleset`].
+fn rules_are_only_ours(rules: &str) -> bool {
+    let ours = [
+        "scrub in all fragment reassemble".to_owned(),
+        format!("anchor \"{ANCHOR_NAME}\" all"),
+    ];
+    rules
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .all(|line| ours.iter().any(|rule| line == rule))
 }
 
 /// Whether the main ruleset has no filter, NAT or redirection rules.
@@ -158,7 +301,7 @@ fn main_ruleset_is_empty() -> Result<bool> {
 /// connection opened before the kill switch keeps going around the tunnel. Killing every state
 /// would also cut connections that the policy allows, such as LAN traffic and the tunnel itself.
 fn kill_disallowed_states(policy: &FirewallPolicy) {
-    let states = match pfctl(&["-s", "states"]) {
+    let states = match pfctl(&["-s", "states", "-vv"]) {
         Ok(states) => states,
         Err(error) => {
             tracing::error!("Failed to list pf states: {error}");
@@ -166,25 +309,102 @@ fn kill_disallowed_states(policy: &FirewallPolicy) {
         }
     };
 
-    let to_kill: BTreeSet<(IpAddr, IpAddr)> = states
-        .lines()
-        .filter_map(parse_state)
-        .filter(|(local, remote)| !state_is_allowed(policy, *local, *remote))
-        .map(|(local, remote)| (local.ip(), remote.ip()))
-        .collect();
+    for kill in plan_state_kills(policy, &parse_states(&states)) {
+        let result = match &kill {
+            // Both directions: connections this host opened and connections it accepted.
+            StateKill::Pair(local, remote) => {
+                let (local, remote) = (local.to_string(), remote.to_string());
+                pfctl(&["-k", &local, "-k", &remote])
+                    .and_then(|_| pfctl(&["-k", &remote, "-k", &local]))
+            }
+            StateKill::Id(id) => pfctl(&["-k", "id", "-k", id]),
+        };
+        if let Err(error) = result {
+            tracing::warn!("Failed to kill pf states: {error}");
+        }
+    }
+}
 
-    for (local, remote) in to_kill {
-        let (local, remote) = (local.to_string(), remote.to_string());
-        // Both directions: connections this host opened and connections it accepted.
-        for args in [
-            ["-k", local.as_str(), "-k", remote.as_str()],
-            ["-k", remote.as_str(), "-k", local.as_str()],
-        ] {
-            if let Err(error) = pfctl(&args) {
-                tracing::warn!("Failed to kill pf states: {error}");
+/// One pf state: this host's address, the peer's address, and `<id>/<creatorid>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PfState {
+    local: SocketAddr,
+    remote: SocketAddr,
+    id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum StateKill {
+    /// Every state between two hosts.
+    Pair(IpAddr, IpAddr),
+    /// One state, by `<id>/<creatorid>`.
+    Id(String),
+}
+
+/// Parses `pfctl -s states -vv`: a state line, then indented lines, one of them
+/// `id: b67b196b00000000 creatorid: 1453ddff`.
+fn parse_states(output: &str) -> Vec<PfState> {
+    let mut states: Vec<PfState> = Vec::new();
+    let mut current_is_state = false;
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            let parsed = parse_state(line);
+            current_is_state = parsed.is_some();
+            if let Some((local, remote)) = parsed {
+                states.push(PfState {
+                    local,
+                    remote,
+                    id: None,
+                });
+            }
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let (true, ["id:", id, "creatorid:", creator, ..]) = (current_is_state, &fields[..])
+            && let Some(state) = states.last_mut()
+        {
+            state.id = Some(format!("{id}/{creator}"));
+        }
+    }
+    states
+}
+
+/// Which states to kill so that only the ones `policy` allows remain.
+///
+/// Where every state between two hosts is disallowed, they are killed together, which takes
+/// two pfctl calls however many states there are. Where the hosts also share an allowed state,
+/// such as a tunnel to the same gateway, only the disallowed states are killed, one by one.
+fn plan_state_kills(policy: &FirewallPolicy, states: &[PfState]) -> BTreeSet<StateKill> {
+    let mut by_pair: std::collections::BTreeMap<(IpAddr, IpAddr), Vec<(&PfState, bool)>> =
+        Default::default();
+    for state in states {
+        by_pair
+            .entry((state.local.ip(), state.remote.ip()))
+            .or_default()
+            .push((state, state_is_allowed(policy, state.local, state.remote)));
+    }
+
+    let mut kills = BTreeSet::new();
+    for ((local, remote), pair_states) in by_pair {
+        if pair_states.iter().all(|(_, allowed)| *allowed) {
+            continue;
+        }
+        let ids: Option<Vec<&String>> = pair_states
+            .iter()
+            .filter(|(_, allowed)| !allowed)
+            .map(|(state, _)| state.id.as_ref())
+            .collect();
+        match ids {
+            Some(ids) if pair_states.iter().any(|(_, allowed)| *allowed) => {
+                kills.extend(ids.into_iter().cloned().map(StateKill::Id));
+            }
+            // All disallowed, or an id is missing: a disallowed state must not survive.
+            _ => {
+                kills.insert(StateKill::Pair(local, remote));
             }
         }
     }
+    kills
 }
 
 /// Parses one line of `pfctl -s states` into the local and remote address of the state.
@@ -228,11 +448,12 @@ fn state_is_allowed(policy: &FirewallPolicy, local: SocketAddr, remote: SocketAd
         return true;
     }
 
-    // The tunnel to the entry gateway itself.
+    // The tunnel to the entry gateway itself, on its own port only: other connections to the
+    // gateway host are not allowed by the rules either.
     if policy
         .peer_endpoints()
         .iter()
-        .any(|peer| peer.endpoint.address.ip() == remote.ip())
+        .any(|peer| peer.endpoint.address == remote)
     {
         return true;
     }
@@ -248,6 +469,12 @@ fn state_is_allowed(policy: &FirewallPolicy, local: SocketAddr, remote: SocketAd
         .is_some_and(|dns| dns.non_tunnel_dns().iter().any(|ep| ep.address == remote))
     {
         return true;
+    }
+
+    // DNS outside the tunnel is blocked before the LAN is allowed, so a resolver on the LAN is
+    // not reachable either.
+    if remote.port() == 53 {
+        return false;
     }
 
     policy.allow_lan()
@@ -292,6 +519,15 @@ fn enable() -> Result<()> {
         Ok(_) => Ok(()),
         // pfctl reports an error if pf is already enabled.
         Err(Error::Pfctl(message)) if message.contains("already enabled") => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn disable() -> Result<()> {
+    match pfctl(&["-d"]) {
+        Ok(_) => Ok(()),
+        // pfctl reports an error if pf is already disabled.
+        Err(Error::Pfctl(message)) if message.contains("not enabled") => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -727,6 +963,17 @@ mod tests {
             addr(physical),
             addr("192.0.2.80:443")
         ));
+        // Another port on the entry gateway, and DNS to a resolver on the LAN.
+        assert!(!state_is_allowed(
+            &policy,
+            addr(physical),
+            addr("203.0.113.7:443")
+        ));
+        assert!(!state_is_allowed(
+            &policy,
+            addr(physical),
+            addr("192.168.1.1:53")
+        ));
 
         let blocked = FirewallPolicy::Blocked {
             allow_lan: false,
@@ -823,6 +1070,130 @@ mod tests {
         assert!(state_is_allowed(&two_hop, addr("10.0.0.2:40000"), remote));
         assert!(state_is_allowed(&two_hop, addr("10.1.0.2:40000"), remote));
         assert!(!state_is_allowed(&two_hop, physical, remote));
+    }
+
+    const STATES_VV: &str = "No ALTQ support in kernel\n\
+ALTQ related functions disabled\n\
+all tcp 10.0.2.15:40028 -> 10.0.2.2:22       ESTABLISHED:ESTABLISHED\n\
+   [463826616 + 65536]  [0 + 256]\n\
+   age 00:00:00, expires in 00:01:30, 1:1 pkts, 60:40 bytes, anchor 0, rule 0\n\
+   id: b67b196b00000000 creatorid: 1453ddff\n\
+   origif: vtnet0\n\
+all udp 10.0.2.15:41000 -> 203.0.113.7:51820       MULTIPLE:MULTIPLE\n\
+   age 00:01:00, expires in 00:00:59, 9:9 pkts, 900:900 bytes, rule 3\n\
+   id: b77b196b00000000 creatorid: 1453ddff\n\
+all tcp 10.0.2.15:41001 -> 203.0.113.7:443       ESTABLISHED:ESTABLISHED\n\
+   id: b87b196b00000000 creatorid: 1453ddff\n\
+all icmp 10.0.2.15:16901 -> 10.0.2.2:8       0:0\n\
+   age 00:00:00, expires in 00:00:10, 1:1 pkts, 84:84 bytes, anchor 0, rule 0\n";
+
+    #[test]
+    fn parses_verbose_pf_states() {
+        let states = parse_states(STATES_VV);
+        let summary: Vec<_> = states
+            .iter()
+            .map(|state| (state.remote.to_string(), state.id.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "10.0.2.2:22".into(),
+                    Some("b67b196b00000000/1453ddff".into())
+                ),
+                (
+                    "203.0.113.7:51820".into(),
+                    Some("b77b196b00000000/1453ddff".into())
+                ),
+                (
+                    "203.0.113.7:443".into(),
+                    Some("b87b196b00000000/1453ddff".into())
+                ),
+                ("10.0.2.2:8".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn kills_disallowed_states_without_cutting_allowed_ones() {
+        let policy = FirewallPolicy::Connected {
+            peer_endpoints: vec![peer()],
+            tunnel: tunnel(),
+            allow_lan: false,
+            dns_config: AllowedDns::new(vec![], vec![]),
+        };
+        let kills = plan_state_kills(&policy, &parse_states(STATES_VV));
+        let local: IpAddr = "10.0.2.15".parse().unwrap();
+        // 10.0.2.2 has only disallowed states (LAN is not allowed): killed as a pair. The
+        // gateway also carries the tunnel, so only the HTTPS state to it is killed.
+        assert_eq!(
+            kills.into_iter().collect::<Vec<_>>(),
+            [
+                StateKill::Pair(local, "10.0.2.2".parse().unwrap()),
+                StateKill::Id("b87b196b00000000/1453ddff".into()),
+            ]
+        );
+
+        // A pair with an allowed state and a disallowed state without an id is killed
+        // whole: a disallowed state must not survive.
+        let states = vec![
+            PfState {
+                local: "10.0.2.15:41000".parse().unwrap(),
+                remote: "203.0.113.7:51820".parse().unwrap(),
+                id: Some("1/1".into()),
+            },
+            PfState {
+                local: "10.0.2.15:41001".parse().unwrap(),
+                remote: "203.0.113.7:443".parse().unwrap(),
+                id: None,
+            },
+        ];
+        assert_eq!(
+            plan_state_kills(&policy, &states)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [StateKill::Pair(local, "203.0.113.7".parse().unwrap())]
+        );
+
+        // Nothing to kill when everything is allowed.
+        let allowed = &states[..1];
+        assert!(plan_state_kills(&policy, allowed).is_empty());
+    }
+
+    #[test]
+    fn changes_survive_the_state_file() {
+        for changes in [
+            Changes::default(),
+            Changes {
+                replaced_main_ruleset: true,
+                enabled_pf: false,
+            },
+            Changes {
+                replaced_main_ruleset: true,
+                enabled_pf: true,
+            },
+        ] {
+            assert_eq!(
+                Changes::from_file_contents(&changes.to_file_contents()),
+                changes
+            );
+        }
+        assert!(Changes::from_file_contents("").is_empty());
+        assert!(Changes::from_file_contents("garbage\nenabled_pf=yes\n").is_empty());
+    }
+
+    #[test]
+    fn recognises_only_its_own_main_ruleset() {
+        assert!(rules_are_only_ours(
+            "scrub in all fragment reassemble\nanchor \"nym\" all\n"
+        ));
+        assert!(rules_are_only_ours("anchor \"nym\" all\n"));
+        assert!(!rules_are_only_ours(
+            "scrub in all fragment reassemble\nanchor \"nym\" all\npass in all\n"
+        ));
+        assert!(!rules_are_only_ours(
+            "block drop in quick proto tcp to port 9\n"
+        ));
     }
 
     #[test]
@@ -968,6 +1339,48 @@ mod tests {
     static PF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Resets the firewall when the test ends, also when it fails.
+    /// A daemon killed with a replaced main ruleset and pf enabled by it, then started again,
+    /// requires root.
+    #[test]
+    #[ignore = "changes the pf configuration of the machine, requires root"]
+    fn undoes_the_changes_of_a_crashed_daemon() {
+        let _lock = PF_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_enabled = is_enabled().unwrap();
+        let state_file =
+            std::env::temp_dir().join(format!("nym-firewall-test-{}.pf", std::process::id()));
+
+        let _ = pfctl(&["-d"]);
+        pfctl_load(&[], "").unwrap();
+        let mut crashed = Firewall::with_state_file(state_file.clone()).unwrap();
+        crashed
+            .apply_policy(FirewallPolicy::Blocked {
+                allow_lan: false,
+                allowed_endpoints: vec![peer()],
+            })
+            .unwrap();
+        assert!(is_enabled().unwrap());
+        // The daemon dies without resetting its policy.
+        std::mem::forget(crashed);
+        assert!(state_file.exists());
+
+        let _restarted = Firewall::with_state_file(state_file.clone()).unwrap();
+        assert!(!is_enabled().unwrap());
+        assert!(pfctl(&["-s", "rules"]).unwrap().trim().is_empty());
+        assert!(
+            pfctl(&["-a", ANCHOR_NAME, "-s", "rules"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        assert!(!state_file.exists());
+
+        if was_enabled {
+            enable().unwrap();
+        }
+    }
+
     struct ResetOnDrop(Firewall);
 
     impl Drop for ResetOnDrop {
