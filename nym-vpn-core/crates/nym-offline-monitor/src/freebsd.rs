@@ -120,4 +120,73 @@ mod tests {
         shutdown_token.cancel();
         route_manager.stop().await;
     }
+
+    fn route(args: &[&str]) -> String {
+        let output = std::process::Command::new("/sbin/route")
+            .arg("-n")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "route {args:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Puts the IPv4 default route back, even if the test fails.
+    struct RestoreDefaultRoute(String);
+
+    impl Drop for RestoreDefaultRoute {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/sbin/route")
+                .args(["-n", "add", "-inet", "default", &self.0])
+                .status();
+        }
+    }
+
+    /// Goes offline when the default route goes away and online when it is back, requires root.
+    ///
+    /// The machine has no IPv4 default route for a moment.
+    #[tokio::test]
+    #[ignore = "removes the default route of the machine for a moment, requires root"]
+    async fn follows_the_default_route() {
+        let gateway = route(&["get", "-inet", "default"])
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("gateway:")
+                    .map(|g| g.trim().to_owned())
+            })
+            .expect("the test needs an IPv4 default route through a gateway");
+
+        let route_manager = RouteManagerHandle::spawn().await.unwrap();
+        let (notify_tx, mut notify_rx) = watch::channel(Connectivity::PresumeOnline);
+        let shutdown_token = CancellationToken::new();
+        let handle = spawn_monitor(notify_tx, route_manager.clone(), shutdown_token.clone())
+            .await
+            .unwrap();
+        let ipv4 = |connectivity: Connectivity| match connectivity {
+            Connectivity::Status { ipv4, .. } => ipv4,
+            Connectivity::PresumeOnline => panic!("the routes are known"),
+        };
+        assert!(ipv4(handle.connectivity().await));
+
+        let restore = RestoreDefaultRoute(gateway.clone());
+        route(&["delete", "-inet", "default"]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), notify_rx.changed())
+            .await
+            .expect("no notification within 10 s")
+            .unwrap();
+        assert!(!ipv4(*notify_rx.borrow_and_update()));
+        assert!(!ipv4(handle.connectivity().await));
+
+        drop(restore);
+        tokio::time::timeout(std::time::Duration::from_secs(10), notify_rx.changed())
+            .await
+            .expect("no notification within 10 s")
+            .unwrap();
+        assert!(ipv4(*notify_rx.borrow_and_update()));
+
+        // The monitor ends with the route manager.
+        route_manager.stop().await;
+        drop(shutdown_token);
+    }
 }
