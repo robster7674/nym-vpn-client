@@ -1802,6 +1802,10 @@ impl TunnelMonitor {
 
         #[cfg(target_os = "freebsd")]
         {
+            use std::os::fd::AsRawFd;
+
+            tun_ipv6::disable_tun_header(tun_device.deref().as_raw_fd())
+                .map_err(|e| Error::CreateTunDevice(tun::Error::Io(e)))?;
             let tun_name = tun_device
                 .deref()
                 .tun_name()

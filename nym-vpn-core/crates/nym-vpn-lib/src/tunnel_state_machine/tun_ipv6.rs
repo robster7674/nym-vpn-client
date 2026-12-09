@@ -1,9 +1,12 @@
 // Copyright 2023 - Nym Technologies SA <contact@nymtech.net>
 // SPDX-License-Identifier: GPL-3.0-only
 
-#[cfg(target_os = "freebsd")]
-use std::net::{IpAddr, Ipv4Addr};
 use std::{io, net::Ipv6Addr, process::Command};
+#[cfg(target_os = "freebsd")]
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    os::fd::RawFd,
+};
 
 #[cfg(target_os = "linux")]
 pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
@@ -20,9 +23,22 @@ pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
     Ok(())
 }
 
+/// Sets the IPv6 address of a tun device.
+///
+/// Duplicate address detection is turned off first, as on a point-to-point tunnel there is no one
+/// to detect, and it would leave the address tentative, so unusable, for about a second. No
+/// link-local address is added either: nothing on the tunnel uses one.
 #[cfg(target_os = "freebsd")]
 pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
+    ifconfig(device_name, &ipv6_flag_args(device_name))?;
     ifconfig(device_name, &ipv6_args(device_name, ipv6_addr))
+}
+
+#[cfg(target_os = "freebsd")]
+fn ipv6_flag_args(device_name: &str) -> Vec<String> {
+    [device_name, "inet6", "-auto_linklocal", "no_dad"]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 #[cfg(target_os = "freebsd")]
@@ -34,6 +50,24 @@ fn ipv6_args(device_name: &str, ipv6_addr: Ipv6Addr) -> Vec<String> {
         "prefixlen".to_owned(),
         "128".to_owned(),
     ]
+}
+
+// `TUNSIFHEAD` and `TUNGIFHEAD` from <net/if_tun.h>.
+#[cfg(target_os = "freebsd")]
+nix::ioctl_write_ptr_bad!(tun_set_ifhead, 0x8004_7460, nix::libc::c_int);
+#[cfg(all(test, target_os = "freebsd"))]
+nix::ioctl_read_bad!(tun_get_ifhead, 0x4004_7461, nix::libc::c_int);
+
+/// Turns off the address family header on a tun device, which is what the tun crate expects.
+///
+/// A tun device keeps this mode until it is destroyed, so a device that ppp(8), OpenVPN or
+/// wireguard-go used before still has it, and every packet would then be framed wrongly.
+#[cfg(target_os = "freebsd")]
+pub fn disable_tun_header(fd: RawFd) -> io::Result<()> {
+    let off: nix::libc::c_int = 0;
+    // SAFETY: `fd` is an open tun device and the argument is a valid int.
+    unsafe { tun_set_ifhead(fd, &off) }.map_err(io::Error::from)?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -133,6 +167,38 @@ mod tests {
             ipv6_args("tun0", "fd00::2".parse().unwrap()),
             ["tun0", "inet6", "fd00::2", "prefixlen", "128"]
         );
+        assert_eq!(
+            ipv6_flag_args("tun0"),
+            ["tun0", "inet6", "-auto_linklocal", "no_dad"]
+        );
+    }
+
+    /// Clears the header mode that an earlier user of a tun device left set, requires root.
+    #[test]
+    #[ignore = "creates a tun device, requires root"]
+    fn turns_off_the_tun_header() {
+        use std::os::fd::AsRawFd;
+
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tun9")
+            .unwrap();
+        let fd = device.as_raw_fd();
+        let header = || {
+            let mut on: nix::libc::c_int = -1;
+            unsafe { tun_get_ifhead(fd, &mut on) }.unwrap();
+            on
+        };
+        let on: nix::libc::c_int = 1;
+        unsafe { tun_set_ifhead(fd, &on) }.unwrap();
+        assert_eq!(header(), 1);
+
+        disable_tun_header(fd).unwrap();
+        assert_eq!(header(), 0);
+
+        drop(device);
+        let _ = Command::new("ifconfig").args(["tun9", "destroy"]).status();
     }
 
     /// Configures a real tun device, requires root.
@@ -154,6 +220,7 @@ mod tests {
         assert!(config.contains("inet 10.8.0.2 --> 10.8.0.2"), "{config}");
         assert!(config.contains("mtu 1280"), "{config}");
         assert!(config.contains("inet6 fd00:8::2"), "{config}");
+        assert!(!config.contains("tentative"), "{config}");
         assert!(config.contains("UP"), "{config}");
 
         // Errors of ifconfig are reported.
