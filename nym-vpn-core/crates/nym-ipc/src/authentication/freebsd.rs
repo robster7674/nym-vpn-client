@@ -69,8 +69,10 @@ fn user_in_group(uid: Uid, gid: Option<Gid>) -> bool {
     in_group
 }
 
+/// Unlike Linux, the check is not skipped in debug builds: it is cheap, needs no prompt, and the
+/// FreeBSD port is mostly tested with debug builds, so skipping it would leave it untested.
 fn skip_authentication_checks(disable_client_verification: bool) -> bool {
-    cfg!(debug_assertions) || disable_client_verification
+    disable_client_verification
 }
 
 pub(crate) fn incoming(

@@ -5,6 +5,9 @@
 //!
 //! The DNS servers are registered as an exclusive record, so that resolv.conf only lists the
 //! servers of the tunnel while it is up. Removing the record restores the previous servers.
+//!
+//! Records are named `<interface>.nym`. Records with that suffix that are left over from a daemon
+//! that crashed are removed when the monitor is created.
 
 use std::{collections::HashSet, io, path::Path, process::Stdio};
 
@@ -13,6 +16,9 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use super::DnsConfig;
 
 const RESOLVCONF: &str = "/sbin/resolvconf";
+
+/// Suffix of the resolvconf(8) records this monitor creates.
+const RECORD_SUFFIX: &str = ".nym";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -47,13 +53,14 @@ impl super::DnsMonitorT for DnsMonitor {
         if !Path::new(RESOLVCONF).exists() {
             return Err(Error::NoResolvconf);
         }
+        remove_stale_records();
         Ok(DnsMonitor {
             record_names: HashSet::new(),
         })
     }
 
     async fn set(&mut self, interface: &str, config: DnsConfig) -> Result<()> {
-        let record_name = format!("{interface}.nym");
+        let record_name = format!("{interface}{RECORD_SUFFIX}");
         let record_contents: String = config
             .addresses
             .iter()
@@ -111,10 +118,49 @@ impl super::DnsMonitorT for DnsMonitor {
     }
 }
 
+/// Removes the records of a daemon that did not reset its DNS configuration, for example because
+/// it crashed. Without this, resolv.conf keeps pointing at a resolver that no longer exists.
+fn remove_stale_records() {
+    let output = match std::process::Command::new(RESOLVCONF)
+        .args(["-i", &format!("*{RECORD_SUFFIX}")])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!("Failed to list resolvconf records: {error}");
+            return;
+        }
+    };
+    // `resolvconf -i` exits with an error when no record matches.
+    for record_name in stale_record_names(&String::from_utf8_lossy(&output.stdout)) {
+        tracing::warn!("Removing stale resolvconf record '{record_name}'");
+        let result = std::process::Command::new(RESOLVCONF)
+            .args(["-d", record_name, "-f"])
+            .stdin(Stdio::null())
+            .status();
+        if !result.is_ok_and(|status| status.success()) {
+            tracing::error!("Failed to remove resolvconf record '{record_name}'");
+        }
+    }
+}
+
+fn stale_record_names(listing: &str) -> impl Iterator<Item = &str> {
+    listing
+        .split_whitespace()
+        .filter(|name| name.ends_with(RECORD_SUFFIX) && name.len() > RECORD_SUFFIX.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::DnsMonitorT;
+
+    #[test]
+    fn finds_stale_records() {
+        let names: Vec<_> = stale_record_names("tun0.nym tun1.nym\nvtnet0 .nym\n").collect();
+        assert_eq!(names, ["tun0.nym", "tun1.nym"]);
+    }
 
     /// Registers DNS servers with resolvconf, requires root.
     #[tokio::test]

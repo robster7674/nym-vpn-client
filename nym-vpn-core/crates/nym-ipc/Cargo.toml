@@ -27,7 +27,7 @@ zbus = { workspace = true, optional = true }
 zbus_polkit = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
-nix = { workspace = true, optional = true }
+nix = { workspace = true, optional = true, features = ["user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
