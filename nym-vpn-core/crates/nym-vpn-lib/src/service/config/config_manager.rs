@@ -58,6 +58,7 @@ impl VpnServiceConfigManager {
     ) -> Result<Self> {
         let toml_config_path = network_config_dir.join(DEFAULT_CONFIG_FILE_TOML);
         let json_config_path = network_config_dir.join(DEFAULT_CONFIG_FILE_JSON);
+        let mut persist = true;
         let (config, version) =
             match Self::read_from_file(&toml_config_path, &json_config_path).await {
                 Ok((config, version)) => (config, version),
@@ -67,15 +68,29 @@ impl VpnServiceConfigManager {
                         "Failed to read service config file {}; using default",
                         json_config_path.display()
                     );
+                    // The defaults are written next, and the TOML file is removed: keep the file
+                    // that could not be read, so that the settings in it are not lost.
+                    let unreadable = if json_config_path.exists() {
+                        &json_config_path
+                    } else {
+                        &toml_config_path
+                    };
+                    if unreadable.exists() {
+                        persist = Self::keep_unreadable_file(unreadable).await;
+                    }
                     (nym_vpn_lib_types::VpnServiceConfig::default(), None)
                 }
             };
 
         let config_manager = Self {
-            json_config_path: Some(json_config_path),
+            // Without a copy of an unreadable file, nothing is written over it.
+            json_config_path: persist.then_some(json_config_path),
             config: Box::new(config),
             tunnel_event_tx,
         };
+        if !persist {
+            return Ok(config_manager);
+        }
 
         // If we didn't read the latest version then write the config straight back to file
         if version != Some(VpnServiceConfigVersion::latest()) {
@@ -437,6 +452,31 @@ impl VpnServiceConfigManager {
     }
 
     /// Returns the configuration as well as the version read from file.
+    /// Renames a config file that could not be read to `<name>.unreadable`. Returns whether it
+    /// was kept.
+    async fn keep_unreadable_file(path: &Path) -> bool {
+        let mut kept = path.as_os_str().to_owned();
+        kept.push(".unreadable");
+        let kept = PathBuf::from(kept);
+        match fs::rename(path, &kept).await {
+            Ok(()) => {
+                tracing::warn!(
+                    "Kept the unreadable config file as {}; its settings are not used",
+                    kept.display()
+                );
+                true
+            }
+            Err(e) => {
+                trace_err_chain!(
+                    e,
+                    "Failed to keep the unreadable config file {}; not writing the config",
+                    path.display()
+                );
+                false
+            }
+        }
+    }
+
     async fn read_from_file(
         toml_config_path: &Path,
         json_config_path: &Path,

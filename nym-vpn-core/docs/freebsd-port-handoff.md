@@ -130,6 +130,27 @@ To measure it: build the tests with `CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLA
 on FreeBSD with `LLVM_PROFILE_FILE=/tmp/cov/%p-%m.profraw`, copy the profiles back, and run `llvm-profdata merge` and
 `llvm-cov report` from the rustup `llvm-tools` component on the same binaries.
 
+### Fourth round (2026-12-09): more bugs, upstream merge, coverage
+
+Upstream `develop` was merged (8 commits, no conflicts). A further review found more bugs. Each one is listed, with
+the commit that fixes it, in [freebsd-upstream-issues.md](freebsd-upstream-issues.md), which is written for upstream.
+The most serious:
+
+- Any local user could block every IPC client, and the daemon's shutdown, by connecting and sending nothing. This
+  affects all platforms.
+- After an administrator reloaded pf, policies went into an anchor that nothing evaluated, so traffic leaked while the
+  daemon reported the firewall as applied.
+- An unreadable config file was replaced by the defaults and the legacy TOML deleted. A legacy config with an exit
+  address was always unreadable, which is also why upstream disabled `test_service_config_migrate_toml_address`.
+  Both are fixed and the test is enabled again.
+
+Coverage tests were added where the FreeBSD files were below 90%:
+
+- DNS failure paths, using a fake resolvconf.
+- IPC: secondary groups, and clients on the real socket.
+- Offline monitor: following a removed and restored default route.
+- Routing: refresh, failed batches, and the takeover of existing routes.
+
 ### Cross-checking without a VM
 
 `cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):

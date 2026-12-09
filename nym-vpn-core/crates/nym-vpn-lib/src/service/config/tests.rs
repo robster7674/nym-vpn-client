@@ -2019,3 +2019,31 @@ fn legacy_exit_address_parses_from_bytes_and_base58() {
     };
     assert!(nym_vpn_lib_types::ExitPoint::try_from(truncated).is_err());
 }
+
+/// A config file that cannot be read is kept, instead of being overwritten with the defaults or
+/// removed.
+#[tokio::test]
+async fn unreadable_config_files_are_kept() {
+    for file_name in [DEFAULT_CONFIG_FILE_JSON, DEFAULT_CONFIG_FILE_TOML] {
+        let temp_dir = tempdir().unwrap();
+        let dir = temp_dir.path();
+        let path = dir.join(file_name);
+        fs::write(&path, "not a config {").await.unwrap();
+
+        let config_manager = VpnServiceConfigManager::new(dir, None).await.unwrap();
+        assert_eq!(
+            config_manager.config(),
+            &nym_vpn_lib_types::VpnServiceConfig::default()
+        );
+
+        let kept = dir.join(format!("{file_name}.unreadable"));
+        assert_eq!(
+            fs::read_to_string(&kept).await.unwrap(),
+            "not a config {",
+            "{file_name}"
+        );
+        assert!(!dir.join(DEFAULT_CONFIG_FILE_TOML).exists(), "{file_name}");
+        // The defaults are written as the current config.
+        assert!(dir.join(DEFAULT_CONFIG_FILE_JSON).exists(), "{file_name}");
+    }
+}
