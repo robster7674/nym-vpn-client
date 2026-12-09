@@ -150,6 +150,82 @@ mod tests {
         }
     }
 
+    /// `nobody` exists on every FreeBSD system and is in no secondary group.
+    fn nobody() -> User {
+        User::from_name("nobody").unwrap().expect("the nobody user")
+    }
+
+    #[test]
+    fn other_groups_are_looked_up() {
+        // Not the primary group of nobody, and not in its group list.
+        assert!(!user_in_group(nobody().uid, Some(Gid::from_raw(0))));
+    }
+
+    /// A member of the group through /etc/group, not as its primary group, requires root.
+    #[test]
+    #[ignore = "adds a group to the system, requires root"]
+    fn secondary_groups_count() {
+        let pw = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/usr/sbin/pw")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "pw {args:?}"
+            );
+        };
+        pw(&["groupadd", "nymipctest", "-M", "nobody"]);
+        let gid = nix::unistd::Group::from_name("nymipctest")
+            .unwrap()
+            .unwrap()
+            .gid;
+        let in_group = user_in_group(nobody().uid, Some(gid));
+        pw(&["groupdel", "nymipctest"]);
+        assert!(in_group);
+    }
+
+    /// Clients connect through the real socket, with and without the check.
+    #[tokio::test]
+    async fn accepts_clients_on_the_socket() {
+        use tokio_stream::StreamExt;
+
+        let me = User::from_uid(Uid::current()).unwrap().unwrap();
+        for (disable_client_verification, gid, accepted) in [
+            (true, None, true),
+            (false, Some(me.gid), true),
+            (false, None, Uid::current().is_root()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nym-vpnd.sock");
+            let material = AuthenticationMaterial {
+                disable_client_verification,
+                nym_vpn_gid: gid,
+                shutdown_token: tokio_util::sync::CancellationToken::new(),
+            };
+            let shutdown = material.shutdown_token.clone();
+            let incoming = crate::uds::incoming(path.clone(), material).await.unwrap();
+            tokio::pin!(incoming);
+
+            let (client, server) = tokio::join!(crate::client::connect(path), async {
+                tokio::time::timeout(std::time::Duration::from_secs(2), incoming.next()).await
+            });
+            assert_eq!(
+                client.is_ok(),
+                accepted,
+                "{disable_client_verification} {gid:?}"
+            );
+            assert_eq!(
+                matches!(server, Ok(Some(Ok(_)))),
+                accepted,
+                "{disable_client_verification} {gid:?}"
+            );
+
+            shutdown.cancel();
+            assert!(incoming.next().await.is_none());
+        }
+    }
+
     #[test]
     fn verification_is_skipped_only_when_disabled() {
         assert!(skip_authentication_checks(true));
