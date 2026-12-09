@@ -88,3 +88,40 @@ pub(crate) fn incoming(
     let auth_layer = AuthenticationLayer::new(uds, auth_material, shutdown_token);
     auth_layer.stream()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_is_always_in_the_group() {
+        assert!(user_in_group(Uid::from_raw(0), None));
+    }
+
+    #[test]
+    fn needs_an_existing_user_and_group() {
+        let me = Uid::current();
+        if me.is_root() {
+            return;
+        }
+        assert!(!user_in_group(me, None));
+        // No user has this uid.
+        assert!(!user_in_group(
+            Uid::from_raw(4_000_000_000),
+            Some(Gid::from_raw(0))
+        ));
+    }
+
+    #[test]
+    fn primary_group_counts() {
+        let me = Uid::current();
+        let user = User::from_uid(me).unwrap().unwrap();
+        assert!(user_in_group(me, Some(user.gid)));
+    }
+
+    #[test]
+    fn verification_is_skipped_only_when_disabled() {
+        assert!(skip_authentication_checks(true));
+        assert!(!skip_authentication_checks(false));
+    }
+}

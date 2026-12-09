@@ -160,6 +160,9 @@ mod tests {
     fn finds_stale_records() {
         let names: Vec<_> = stale_record_names("tun0.nym tun1.nym\nvtnet0 .nym\n").collect();
         assert_eq!(names, ["tun0.nym", "tun1.nym"]);
+        // Only whole `.nym` suffixes, as `resolvconf -i` lists them on one line.
+        let names: Vec<_> = stale_record_names("lo0.nymx tun0.nym.bak em0 tun2.nym").collect();
+        assert_eq!(names, ["tun2.nym"]);
     }
 
     /// Registers DNS servers with resolvconf, requires root.

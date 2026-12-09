@@ -55,7 +55,7 @@ windows = { workspace = true, features = ["Win32_Foundation"] }
 nym-windows = { workspace = true, optional = true }
 
 [dev-dependencies]
-strum.workspace = true
+strum = { workspace = true, features = ["derive"] }
 tempfile.workspace = true
 
 [build-dependencies]
