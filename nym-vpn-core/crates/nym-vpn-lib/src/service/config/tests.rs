@@ -307,7 +307,6 @@ identity = [ 99, 23, 98, 234, 66, 161, 195, 63, 155, 161, 250, 207, 17, 158, 136
 }
 
 #[tokio::test]
-#[ignore] // Temporarily disabled due to issues with ExitPoint::Address (de)serialisation.
 async fn test_service_config_migrate_toml_address() {
     let toml_content = r#"
 [entry_point.Gateway]
@@ -318,7 +317,7 @@ address = [5, 56, 84, 195, 94, 238, 210, 124, 65, 143, 209, 144, 22, 255, 91, 18
 "#;
 
     let json_content = r#"{
-  "version": "v12",
+  "version": "v16",
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -326,19 +325,27 @@ address = [5, 56, 84, 195, 94, 238, 210, 124, 65, 143, 209, 144, 22, 255, 91, 18
   },
   "exit_point": {
     "address": {
-            "address": "MNrmKzuKjNdbEhfPUzVNfjw63oBQNSayqoQKGL4JjAV.6fDcSN6faGpvA3pd3riCwjpzXc7RQfWmGMa82UVoEwKE@d5adfJNtcdZW2XwK85JAAU8nXAs9JCPYn2RNvDLZn4e"
+      "address": "MNrmKzuKjNdbEhfPUzVNfjw63oBQNSayqoQKGL4JjAV.6fDcSN6faGpvA3pd3riCwjpzXc7RQfWmGMa82UVoEwKE@d5adfJNtcdZW2XwK85JAAU8nXAs9JCPYn2RNvDLZn4e"
     }
   },
+  "allow_lan": false,
   "disable_ipv6": false,
   "enable_two_hop": true,
-  "enable_bridges": false,
+  "bridge_mode": "off",
   "enable_ad_blocking": false,
+  "enable_conflict_detection": true,
   "fronting_mode": "on_retry",
   "transport_preference": null,
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
-  "custom_dns": null,
+  "custom_dns": {
+    "enabled": false,
+    "dns_servers": []
+  },
+  "default_dns": {
+    "enable_quad9": true
+  },
   "mixnet_traffic": {
     "poisson_parameter_for_loop_cover_stream": null,
     "average_packet_delay": null,
@@ -371,7 +378,8 @@ address = [5, 56, 84, 195, 94, 238, 210, 124, 65, 143, 209, 144, 22, 255, 91, 18
     "different_node_family": true,
     "different_asn": true,
     "different_subnet": true
-  }
+  },
+  "auto_connect": false
 }"#;
 
     let entry_point = nym_vpn_lib_types::EntryPoint::Gateway {
@@ -1978,4 +1986,36 @@ async fn test_service_config_migrate_from_v14() {
     );
 
     run_migrate_json_test(&json_v14_content, &json_latest_content).await;
+}
+
+#[test]
+fn legacy_exit_address_parses_from_bytes_and_base58() {
+    use super::entry_exit::legacy::{ExitPoint, LegacyAddress};
+
+    let base58 = "MNrmKzuKjNdbEhfPUzVNfjw63oBQNSayqoQKGL4JjAV.6fDcSN6faGpvA3pd3riCwjpzXc7RQfWmGMa82UVoEwKE@d5adfJNtcdZW2XwK85JAAU8nXAs9JCPYn2RNvDLZn4e";
+    let expected = nym_vpn_lib_types::ExitPoint::Address {
+        address: Box::new(nym_vpn_lib_types::Recipient::from_str(base58).unwrap()),
+    };
+    let bytes: Vec<u8> = vec![
+        5, 56, 84, 195, 94, 238, 210, 124, 65, 143, 209, 144, 22, 255, 91, 188, 35, 50, 144, 234,
+        226, 114, 99, 40, 10, 102, 200, 170, 19, 162, 86, 134, 84, 20, 195, 193, 42, 194, 230, 153,
+        163, 90, 214, 216, 196, 166, 87, 132, 206, 215, 91, 89, 51, 98, 72, 156, 159, 248, 109,
+        225, 152, 204, 80, 97, 9, 62, 22, 108, 155, 95, 153, 29, 143, 48, 208, 5, 101, 231, 176,
+        93, 107, 229, 11, 225, 145, 1, 14, 219, 44, 88, 199, 206, 40, 185, 150, 151,
+    ];
+
+    for address in [
+        LegacyAddress::Bytes(bytes.clone()),
+        LegacyAddress::Base58(base58.to_owned()),
+    ] {
+        let exit_point =
+            nym_vpn_lib_types::ExitPoint::try_from(ExitPoint::Address { address }).unwrap();
+        assert_eq!(exit_point, expected);
+    }
+
+    // A truncated key list is an error, not a silent default.
+    let truncated = ExitPoint::Address {
+        address: LegacyAddress::Bytes(bytes[..64].to_vec()),
+    };
+    assert!(nym_vpn_lib_types::ExitPoint::try_from(truncated).is_err());
 }

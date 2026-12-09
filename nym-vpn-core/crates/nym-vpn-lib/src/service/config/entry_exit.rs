@@ -31,10 +31,19 @@ pub(crate) mod legacy {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
     pub(crate) enum ExitPoint {
-        Address { address: String },
+        Address { address: LegacyAddress },
         Gateway { identity: Vec<u8> },
         Location { location: String },
         Random,
+    }
+
+    /// A recipient as old daemons wrote it to TOML: the 96 bytes of its three keys, as
+    /// `Gateway` identities are. The base58 string form is accepted too.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(untagged)]
+    pub(crate) enum LegacyAddress {
+        Bytes(Vec<u8>),
+        Base58(String),
     }
 
     impl TryFrom<ExitPoint> for nym_vpn_lib_types::ExitPoint {
@@ -43,8 +52,15 @@ pub(crate) mod legacy {
         fn try_from(value: ExitPoint) -> Result<Self, Self::Error> {
             match value {
                 ExitPoint::Address { address } => {
-                    let recipient = nym_vpn_lib_types::Recipient::try_from_base58_string(&address)
-                        .map_err(|e| ConfigSetupError::ExitPoint(e.to_string()))?;
+                    let recipient = match address {
+                        LegacyAddress::Bytes(bytes) => {
+                            nym_vpn_lib_types::Recipient::try_from_bytes(&bytes)
+                        }
+                        LegacyAddress::Base58(address) => {
+                            nym_vpn_lib_types::Recipient::try_from_base58_string(address)
+                        }
+                    }
+                    .map_err(|e| ConfigSetupError::ExitPoint(e.to_string()))?;
                     Ok(nym_vpn_lib_types::ExitPoint::Address {
                         address: Box::new(recipient),
                     })
