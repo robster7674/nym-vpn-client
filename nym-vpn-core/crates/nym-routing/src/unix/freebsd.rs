@@ -98,7 +98,7 @@ impl RouteManagerImpl {
     }
 
     pub(crate) async fn run(mut self, mut manage_rx: mpsc::UnboundedReceiver<RouteManagerCommand>) {
-        let route_socket = RouteSocket::open()
+        let mut route_socket = RouteSocket::open()
             .inspect_err(|error| {
                 tracing::warn!(
                     "Failed to open a routing socket, polling the routing table: {error}"
@@ -126,8 +126,14 @@ impl RouteManagerImpl {
                 }
                 result = next_route_change(route_socket.as_ref()) => {
                     if let Err(error) = result {
-                        tracing::error!("Failed to read from the routing socket: {error}");
-                        break;
+                        // The manager keeps working without the socket, by polling.
+                        tracing::error!(
+                            "Failed to read from the routing socket, polling from now on: {error}"
+                        );
+                        route_socket = None;
+                        poll = tokio::time::interval(POLL_INTERVAL_WITHOUT_ROUTING_SOCKET);
+                        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        continue;
                     }
                     pending_change.get_or_insert_with(|| Instant::now() + ROUTE_CHANGE_DEBOUNCE);
                 }
@@ -180,16 +186,16 @@ impl RouteManagerImpl {
     }
 
     async fn add_routes(&mut self, routes: HashSet<RequiredRoute>) -> Result<(), Error> {
+        // A failed batch is undone as a whole, and only that batch: routes added earlier stay.
+        let first_of_batch = self.installed.len();
         let mut added = Vec::new();
         for route in routes {
             if let Err(error) = self.install(&route).await {
-                // `remove_installed` takes every route out of the table, so none of this batch
-                // may be reinstalled later by `reapply_routes`.
                 self.required.remove(&route);
                 for route in &added {
                     self.required.remove(route);
                 }
-                self.remove_installed().await;
+                self.remove_installed_from(first_of_batch).await;
                 return Err(error);
             }
             if self.required.insert(route.clone()) {
@@ -247,7 +253,13 @@ impl RouteManagerImpl {
     }
 
     async fn remove_installed(&mut self) {
-        for route in self.installed.drain(..) {
+        self.remove_installed_from(0).await;
+    }
+
+    /// Removes the routes installed from position `first` on.
+    async fn remove_installed_from(&mut self, first: usize) {
+        let first = first.min(self.installed.len());
+        for route in self.installed.drain(first..) {
             let args = delete_args(&route.prefix);
             if let Err(error) = run_route(&args).await {
                 tracing::warn!("Failed to remove route {}: {error}", route.prefix);
@@ -309,17 +321,23 @@ impl RouteManagerImpl {
 pub async fn get_default_route_interfaces(
     family: AddressFamily,
 ) -> Result<DefaultRouteInterfaces, super::Error> {
-    let mut result = DefaultRouteInterfaces::default();
+    Ok(classify_default_routes(default_routes(family).await))
+}
 
-    for route in default_routes(family).await {
-        if is_tunnel_like_interface(&route.interface) {
+/// Splits default routes into physical and virtual interfaces. A tunnel-like interface counts as
+/// physical when it is the uplink that [`select_default_route`] picks, as with PPPoE over
+/// ppp(8), so that it is not reported as a competing VPN.
+fn classify_default_routes(routes: Vec<DefaultRoute>) -> DefaultRouteInterfaces {
+    let uplink = select_default_route(routes.clone()).map(|route| route.interface);
+    let mut result = DefaultRouteInterfaces::default();
+    for route in routes {
+        if is_tunnel_like_interface(&route.interface) && uplink.as_ref() != Some(&route.interface) {
             result.virtual_.insert(route.interface);
         } else {
             result.physical.insert(route.interface);
         }
     }
-
-    Ok(result)
+    result
 }
 
 fn is_tunnel_like_interface(name: &str) -> bool {
@@ -440,10 +458,20 @@ async fn run_route(args: &[String]) -> Result<(), Error> {
 
 /// Look up the default route for the address family, or `None` if there is none.
 async fn get_default_route(family: AddressFamily) -> Option<DefaultRoute> {
-    default_routes(family)
-        .await
-        .into_iter()
-        .find(|route| !is_tunnel_like_interface(&route.interface))
+    select_default_route(default_routes(family).await)
+}
+
+/// Picks the system default route: the first one on a physical interface, or else the first one
+/// on a tunnel-like interface.
+///
+/// The fallback matters for uplinks that are tunnels themselves, such as PPPoE through ppp(8),
+/// which runs over a `tunN` device. A route through the VPN tunnel is never picked here, because
+/// this manager installs it as two /1 halves, and netstat(1) lists only a /0 route as `default`.
+fn select_default_route(routes: Vec<DefaultRoute>) -> Option<DefaultRoute> {
+    let physical = routes
+        .iter()
+        .position(|route| !is_tunnel_like_interface(&route.interface));
+    routes.into_iter().nth(physical.unwrap_or(0))
 }
 
 /// Returns every default route of `family` in the main routing table, in the order netstat(1)
@@ -655,11 +683,41 @@ mod tests {
     }
 
     #[test]
+    fn prefers_physical_default_routes_and_falls_back_to_tunnels() {
+        let route = |interface: &str, ip: &str| DefaultRoute {
+            interface: interface.to_owned(),
+            interface_index: 1,
+            router_ip: Some(ip.parse().unwrap()),
+        };
+        let ppp = route("tun0", "198.51.100.1");
+        let em0 = route("em0", "192.168.1.1");
+        assert_eq!(
+            select_default_route(vec![ppp.clone(), em0.clone()]),
+            Some(em0.clone())
+        );
+        // PPPoE through ppp(8): the only default route is on a tun device.
+        assert_eq!(select_default_route(vec![ppp.clone()]), Some(ppp.clone()));
+        assert_eq!(select_default_route(vec![]), None);
+
+        // The PPPoE uplink is physical; a tunnel next to a physical uplink is virtual.
+        let only_ppp = classify_default_routes(vec![ppp.clone()]);
+        assert!(only_ppp.physical.contains("tun0") && only_ppp.virtual_.is_empty());
+        let both = classify_default_routes(vec![em0, ppp]);
+        assert!(both.physical.contains("em0") && both.virtual_.contains("tun0"));
+    }
+
+    #[test]
     fn tunnel_interfaces() {
         assert!(is_tunnel_like_interface("tun0"));
         assert!(is_tunnel_like_interface("wg1"));
         assert!(!is_tunnel_like_interface("vtnet0"));
         assert!(!is_tunnel_like_interface("tunnel"));
+        for name in ["ovpn0", "gif0", "ipsec1", "tap0", "gre2"] {
+            assert!(is_tunnel_like_interface(name), "{name}");
+        }
+        for name in ["wg", "ng0", "em0", "lo0", "bridge0"] {
+            assert!(!is_tunnel_like_interface(name), "{name}");
+        }
     }
 
     #[test]
