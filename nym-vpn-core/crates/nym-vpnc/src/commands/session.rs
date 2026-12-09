@@ -55,15 +55,21 @@ async fn respond(line: &str, rpc_client: RpcClient) -> Result<bool> {
         Command::Disconnect { wait } => Command::disconnect(rpc_client, wait).await?,
         Command::Status { listen } => Command::status(rpc_client, listen).await?,
         Command::Info => Command::info(rpc_client).await?,
-        Command::GetConfig => Command::get_config(rpc_client).await?,
         Command::Gateway(args) => args.execute(rpc_client).await?,
         Command::Tunnel { subcommand } => subcommand.execute(rpc_client).await?,
         Command::Lan { subcommand } => subcommand.execute(rpc_client).await?,
         Command::AdBlock { subcommand } => subcommand.execute(rpc_client).await?,
+        Command::AutoConnect { subcommand } => subcommand.execute(rpc_client).await?,
         Command::Dns { subcommand } => subcommand.execute(rpc_client).await?,
         Command::Network { subcommand } => subcommand.execute(rpc_client).await?,
         Command::Account { subcommand } => subcommand.execute(rpc_client).await?,
         Command::Device(args) => args.execute(rpc_client).await?,
+        #[cfg(target_os = "macos")]
+        Command::Authorize(args) => {
+            crate::commands::authorization::authorize(rpc_client, args).await?
+        }
+        #[cfg(target_os = "macos")]
+        Command::Deauthorize => crate::commands::authorization::deauthorize(rpc_client).await?,
         Command::Sentry { subcommand } => subcommand.execute(rpc_client).await?,
         Command::Socks5 { subcommand } => subcommand.execute(rpc_client).await?,
         Command::GeoExclusion { subcommand } => subcommand.execute(rpc_client).await?,

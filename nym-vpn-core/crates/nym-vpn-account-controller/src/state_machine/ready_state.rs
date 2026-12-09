@@ -77,9 +77,13 @@ impl<C: ConnectivityMonitor> AccountControllerStateHandler<C> for ReadyState {
             },
             Some(command) = command_rx.recv() => {
                 match command {
-                    AccountCommand::CreateAccount(return_sender) |  AccountCommand::StoreAccount(return_sender, _) => return_existing_account(return_sender),
+                    AccountCommand::CreateAccount(return_sender, _) |  AccountCommand::StoreAccount(return_sender, _) => return_existing_account(return_sender),
                     AccountCommand::RegisterAccount(return_sender, account, platform) => {
                         let res = handler::handle_register_account(shared_state, account, platform).await;
+                        return_sender.send(res);
+                    }
+                    AccountCommand::RedeemFreepass(return_sender, account, code) => {
+                        let res = handler::handle_redeem_freepass(shared_state, account, code).await;
                         return_sender.send(res);
                     }
                     AccountCommand::ForgetAccount(return_sender) => {

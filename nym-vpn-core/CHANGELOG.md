@@ -9,19 +9,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [CLI] `nym-vpnc dns custom set --url` accepts `udp+tcp://HOST[:PORT]` for plain DNS over UDP and TCP, so every server printed by `nym-vpnc dns custom get` can be passed back to `--url` (https://github.com/nymtech/nym-vpn-client/pull/7335)
+
+### Changed
+
+- [iOS] Limit adblocker SQLite memory per connection instead of setting process-wide heap limits that affected other SQLite databases (https://github.com/nymtech/nym-vpn-client/pull/6963)
+- [CLI] `nym-vpnc` prints settings and status as aligned, human readable rows instead of debug output. The `--table-style` option is replaced with the `TABLE_STYLE` environment variable. `gateway list-filtered` is merged into `gateway list`, and `geo-exclusion set` takes `--enabled`, `--listen-port` and `--excluded-countries` options instead of subcommands (https://github.com/nymtech/nym-vpn-client/pull/7335)
+- [CLI] `nym-vpnc dns custom set --plain` is renamed to `--udp-tcp`. `--plain` is still accepted (https://github.com/nymtech/nym-vpn-client/pull/7335)
+
+
+## [2026.17.0] - 2026-12-03
+
+### Added
+
+- [macOS] Add `CreateAccount` (with an optional free pass) and `RedeemFreepass` daemon RPCs, and expose pairing in the uniffi `RpcClient` (https://github.com/nymtech/nym-vpn-client/pull/7178)
+- [CLI] Add setting to stop using Quad9 as a default DNS server. See `nym-vpnc dns default quad9 -h` for more info (https://github.com/nymtech/nym-vpn-client/pull/7246)
+- [CLI] Add setting to auto connect the tunnel as soon as the VPN service starts but only if account is set. Auto-connects once account is set at runtime too. See `nym-vpnc auto-connect -h` for more info (https://github.com/nymtech/nym-vpn-client/pull/7199)
+- [CLI] `nym-vpnc tunnel set --transport-preference` pins the bridge transport to QUIC, TLS or SSH; `auto` clears the pin (https://github.com/nymtech/nym-vpn-client/pull/7195)
+
+### Changed
+
+- `apply_freepass` no longer returns the subscription, and registers an account the VPN API doesn't know yet (https://github.com/nymtech/nym-vpn-client/pull/7178)
+- Account commands return `RateLimited`, `FreepassInvalid`, `FreepassAlreadyRedeemed` and `RecurringSubscriptionActive` errors instead of raw vpn-api errors (https://github.com/nymtech/nym-vpn-client/pull/7197)
+- uniffi `create_account` takes an optional free pass and redeems it before storing the account; `apply_freepass` is renamed to `redeem_freepass` (https://github.com/nymtech/nym-vpn-client/pull/7235)
+- Quad9 is no longer used as a default DNS server when the user or the exit gateway is in France (https://github.com/nymtech/nym-vpn-client/pull/7246)
+- [CLI] `nym-vpnc dns` commands are split into `nym-vpnc dns custom` and `nym-vpnc dns default`, e.g. `nym-vpnc dns set` is now `nym-vpnc dns custom set` and `nym-vpnc dns get-default` is now `nym-vpnc dns default get` (https://github.com/nymtech/nym-vpn-client/pull/7246)
+- Pin the QR pairing PIN to the devices' public keys (https://github.com/nymtech/nym-vpn-client/pull/7193)
+- Stop sending noisy, non-actionable warnings and errors to Sentry (https://github.com/nymtech/nym-vpn-client/pull/7253)
+- Network statistics are off by default. Configs saved without a statistics setting migrate to off (https://github.com/nymtech/nym-vpn-client/pull/7277)
+
+### Fixed
+
+- [Windows] Fixed connection failures in dVPN mode with bridges enabled, where more than eight relay endpoints exceeded the firewall's filter capacity (https://github.com/nymtech/nym-vpn-client/pull/7391)
+- When a specific entry gateway and exit gateway are selected, the tunnel state machine retries indefinitely instead of stopping after three failed attempts (https://github.com/nymtech/nym-vpn-client/pull/7227)
+- [Linux, macOS] Refuse starting `nym-vpnd` if something else is accepting connection on `nym-vpn.sock` to prevent overwriting active UDS socket file. Note: only debug macOS builds use UDS, release builds use XPC that already handles that properly. (https://github.com/nymtech/nym-vpn-client/pull/7200)
+- [Linux] The `nym-vpnd` deb package no longer depends on `polkit-1-auth-agent`, so installing it on a system without a desktop doesn't pull in a graphical polkit agent. The dependency moved to the `nym-vpn-app` deb package. On a headless install, run `nym-vpnc` as root or add your user to the `nym-vpn` group (https://github.com/nymtech/nym-vpn-client/pull/7175)
+- Fix ad-blocker blocking DNS names that are not valid URL hosts, such as `_minecraft._tcp.192.168.1.66` (https://github.com/nymtech/nym-vpn-client/pull/7255)
+- [iOS, Android] Login rejects only an account the VPN API doesn't know. Other VPN API errors no longer block login: the account is stored and checked by the next account sync, as on desktop (https://github.com/nymtech/nym-vpn-client/pull/7225)
+- Update nym to the istanbul release, so the daemon rotates between plain and fronted API addresses when the first one is blocked (https://github.com/nymtech/nym-vpn-client/pull/7269)
+
+
+## [2026.16.0] - 2026-11-18
+
+### Added
+
 - [Linux] Add NetworkManager VPN plugin that can be used to manage VPN connection from system menu. Note that removing VPN from system network settings also disconnects VPN. In all other cases VPN is only managed via UI interaction by user. (https://github.com/nymtech/nym-vpn-client/pull/6873, https://github.com/nymtech/nym-vpn-client/pull/6861)
 - Add `NYM_VPN_API_URL_OVERRIDE` compile time environment variable to override VPN API server in `nym-vpnd` during development (https://github.com/nymtech/nym-vpn-client/pull/6962)
+- [Android] Expose `apply_freepass` to apply a free pass to the signed-in account (https://github.com/nymtech/nym-vpn-client/pull/7085)
+- Add `redeem_freepass` command that creates the stored account on the VPN API with a free pass applied (https://github.com/nymtech/nym-vpn-client/pull/7085)
+
+### Changed
+
+- Strip debug info in release builds (https://github.com/nymtech/nym-vpn-client/pull/7018)
+- [Linux] Use the same systemd unit for `nym-vpnd` in the Debian and AUR packages. The daemon restarts only on failure, 2 seconds after it stops, and no longer orders itself relative to `network-pre.target` or `network-online.target` (https://github.com/nymtech/nym-vpn-client/pull/7072)
 
 ### Fixed
 
 - Restrict allowed IPs for exit gateway (https://github.com/nymtech/nym-vpn-client/pull/6952)
+- Show a specific error when Enhanced connection is On and the entry server has no bridge (https://github.com/nymtech/nym-vpn-client/pull/6973)
+- Connect directly in Auto when the entry server has no bridge (https://github.com/nymtech/nym-vpn-client/pull/6976)
 
 ### Security
 
 - [Android] Build C/C++ dependencies of `nym-vpn-lib` with `-fstack-protector-strong` (https://github.com/nymtech/nym-vpn-client/pull/6960)
+- [Linux, macOS] Disable core dumps of `nym-vpnd`, which would contain the WireGuard private key and account tokens (https://github.com/nymtech/nym-vpn-client/pull/7067, https://github.com/nymtech/nym-vpn-client/pull/7078)
+- [Windows] Exclude `nym-vpnd` from Windows Error Reporting so that crash dumps don't contain the WireGuard private key and account tokens (https://github.com/nymtech/nym-vpn-client/pull/7078)
+- [macOS] Require user presence with password or Touch ID for account-related operations. Affects the app and the CLI. Use `nym-vpnc authorize` and `nym-vpnc deauthorize` to manage authorization (https://github.com/nymtech/nym-vpn-client/pull/6980)
+- Keep the login link received from the website, which carries login data, out of the logs and error messages (https://github.com/nymtech/nym-vpn-client/pull/7086)
+- Zeroize the copy of the account's ecash private key taken when deriving the ecash keypair (https://github.com/nymtech/nym-vpn-client/pull/7084)
+- Zero WireGuard configuration buffers holding private and preshared keys after passing them to wireguard-go (https://github.com/nymtech/nym-vpn-client/pull/7069)
 
 
-## [2026.15.0] - TBD
+## [2026.15.0] - 2026-11-05
 
 ### Added
 

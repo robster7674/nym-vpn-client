@@ -561,6 +561,7 @@ export type TunnelError =
   | 'performant-exit-gw-unavailable'
   | 'invalid-entry-gw-id'
   | 'invalid-exit-gw-id'
+  | 'entry-gw-has-no-bridge'
   | 'invalid-entry-gw-country'
   | 'invalid-exit-gw-country'
   | 'max-devices-reached'
@@ -610,6 +611,7 @@ export type VpndConfig = {
   bridgeMode: BridgeMode;
   netstack: boolean;
   frontingMode: FrontingMode;
+  transportPreference: BridgeTransport | null;
   minGatewayVpnPerformance: number | null;
   residentialExit: boolean;
   mixnetTraffic: MixnetTrafficConfig;

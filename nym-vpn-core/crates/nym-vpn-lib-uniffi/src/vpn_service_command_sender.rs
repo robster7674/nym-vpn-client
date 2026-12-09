@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use nym_common::ErrorExt;
 use nym_vpn_lib::service::{
-    AccountLinksError, GeoExclusionConfigError, ListGatewaysError, SetCustomDnsError,
-    VpnServiceCommand,
+    AccountLinksError, ClientRequest, GeoExclusionConfigError, ListGatewaysError,
+    SetCustomDnsError, SetTransportPreferenceError, VpnServiceCommand,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use nym_vpn_lib_types::{
     AccountCommandError, AccountControllerState, AppCompatibility, AutologinResponse, BridgeMode,
-    DiagnosticRunParams, DnsServer, EntryPoint, ExitPoint, FeatureFlags, FrontingMode, Gateway,
-    GetDeeplinkParams, ListGatewaysOptions, MixnetTrafficConfig, ParsedAccountLinks, Profile,
-    QrPairingConfirmation, QrUrl, RecentGateways, RegisterAccountRequest, RegisterAccountResponse,
-    StoreAccountRequest, StoredAccountMode, SystemMessage, TargetState, TentativeGateways,
-    TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig, VpnServiceInfo,
+    BridgeTransport, DiagnosticRunParams, DnsServer, EntryPoint, ExitPoint, FeatureFlags,
+    FrontingMode, Gateway, GetDeeplinkParams, ListGatewaysOptions, MixnetTrafficConfig,
+    ParsedAccountLinks, Profile, QrPairingConfirmation, QrUrl, RecentGateways,
+    RegisterAccountRequest, RegisterAccountResponse, StoreAccountRequest, StoredAccountMode,
+    SystemMessage, TargetState, TentativeGateways, TunnelState, TunnelType, VpnAccountSummary,
+    VpnServiceConfig, VpnServiceInfo,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +28,7 @@ enum NymVpnServiceCommandInnerError {
     AccountLinks(#[source] AccountLinksError),
     GeoExclusionConfig(#[source] GeoExclusionConfigError),
     SetCustomDns(#[source] SetCustomDnsError),
+    SetTransportPreference(#[source] SetTransportPreferenceError),
 }
 
 impl NymVpnServiceCommandInnerError {
@@ -38,6 +40,7 @@ impl NymVpnServiceCommandInnerError {
             Self::AccountLinks(err) => err.display_chain(),
             Self::GeoExclusionConfig(err) => err.display_chain(),
             Self::SetCustomDns(err) => err.display_chain(),
+            Self::SetTransportPreference(err) => err.display_chain(),
         }
     }
 }
@@ -51,6 +54,7 @@ impl std::fmt::Display for NymVpnServiceCommandInnerError {
             Self::AccountLinks(err) => write!(f, "{}", err),
             Self::GeoExclusionConfig(err) => write!(f, "{}", err),
             Self::SetCustomDns(err) => write!(f, "{}", err),
+            Self::SetTransportPreference(err) => write!(f, "{}", err),
         }
     }
 }
@@ -200,6 +204,19 @@ impl NymVpnServiceCommandSender {
             .await
     }
 
+    pub async fn set_transport_preference(
+        &self,
+        transport_preference: Option<BridgeTransport>,
+    ) -> Result<()> {
+        Ok(self
+            .send_and_wait(
+                VpnServiceCommand::SetTransportPreference,
+                transport_preference,
+            )
+            .await?
+            .map_err(NymVpnServiceCommandInnerError::SetTransportPreference)?)
+    }
+
     pub async fn set_disable_ipv6(&self, disable_ipv6: bool) -> Result<()> {
         self.send_and_wait(VpnServiceCommand::SetDisableIPv6, disable_ipv6)
             .await
@@ -316,17 +333,24 @@ impl NymVpnServiceCommandSender {
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }
 
-    pub async fn create_account(&self) -> Result<()> {
+    /// Creates an account, after redeeming the free pass if given.
+    pub async fn create_account(&self, freepass: Option<String>) -> Result<()> {
         Ok(self
-            .send_and_wait(VpnServiceCommand::CreateAccount, ())
+            .send_and_wait(
+                VpnServiceCommand::CreateAccount,
+                ClientRequest::new(None, freepass),
+            )
             .await?
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }
 
     pub async fn store_account(&self, request: StoreAccountRequest) -> Result<()> {
-        self.send_and_wait(VpnServiceCommand::StoreAccount, request)
-            .await?
-            .map_err(NymVpnServiceCommandInnerError::Account)?;
+        self.send_and_wait(
+            VpnServiceCommand::StoreAccount,
+            ClientRequest::new(None, request),
+        )
+        .await?
+        .map_err(NymVpnServiceCommandInnerError::Account)?;
         Ok(())
     }
 
@@ -337,22 +361,31 @@ impl NymVpnServiceCommandSender {
 
     pub async fn get_stored_mnemonic(&self) -> Result<String> {
         Ok(self
-            .send_and_wait(VpnServiceCommand::GetStoredMnemonic, ())
+            .send_and_wait(
+                VpnServiceCommand::GetStoredMnemonic,
+                ClientRequest::new(None, ()),
+            )
             .await?
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }
 
     pub async fn forget_account(&self) -> Result<()> {
-        self.send_and_wait(VpnServiceCommand::ForgetAccount, ())
-            .await?
-            .map_err(NymVpnServiceCommandInnerError::Account)?;
+        self.send_and_wait(
+            VpnServiceCommand::ForgetAccount,
+            ClientRequest::new(None, ()),
+        )
+        .await?
+        .map_err(NymVpnServiceCommandInnerError::Account)?;
         Ok(())
     }
 
     pub async fn delete_account(&self) -> Result<()> {
-        self.send_and_wait(VpnServiceCommand::DeleteAccount, ())
-            .await?
-            .map_err(NymVpnServiceCommandInnerError::Account)?;
+        self.send_and_wait(
+            VpnServiceCommand::DeleteAccount,
+            ClientRequest::new(None, ()),
+        )
+        .await?
+        .map_err(NymVpnServiceCommandInnerError::Account)?;
         Ok(())
     }
 
@@ -435,6 +468,14 @@ impl NymVpnServiceCommandSender {
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }
 
+    /// Redeems a free pass code on the signed-in account, then refreshes the account state.
+    pub async fn redeem_freepass(&self, code: String) -> Result<()> {
+        Ok(self
+            .send_and_wait(VpnServiceCommand::RedeemFreepass, code)
+            .await?
+            .map_err(NymVpnServiceCommandInnerError::Account)?)
+    }
+
     pub async fn get_deeplink(&self, params: GetDeeplinkParams) -> Result<String> {
         Ok(self
             .send_and_wait(VpnServiceCommand::GetDeeplink, params)
@@ -446,7 +487,7 @@ impl NymVpnServiceCommandSender {
         Ok(self
             .send_and_wait(
                 VpnServiceCommand::DeeplinkStoreAccount,
-                deeplink_callback_url,
+                ClientRequest::new(None, deeplink_callback_url),
             )
             .await?
             .map_err(NymVpnServiceCommandInnerError::Account)?)
@@ -454,7 +495,10 @@ impl NymVpnServiceCommandSender {
 
     pub async fn start_pairing(&self) -> Result<QrUrl> {
         Ok(self
-            .send_and_wait(VpnServiceCommand::StartPairing, ())
+            .send_and_wait(
+                VpnServiceCommand::StartPairing,
+                ClientRequest::new(None, ()),
+            )
             .await?
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }
@@ -468,7 +512,10 @@ impl NymVpnServiceCommandSender {
 
     pub async fn verified_pairing_pin(&self, session_id: u32) -> Result<()> {
         Ok(self
-            .send_and_wait(VpnServiceCommand::VerifiedPairingPin, session_id)
+            .send_and_wait(
+                VpnServiceCommand::VerifiedPairingPin,
+                ClientRequest::new(None, session_id),
+            )
             .await?
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }
@@ -485,7 +532,10 @@ impl NymVpnServiceCommandSender {
         params: GetDeeplinkParams,
     ) -> Result<AutologinResponse> {
         Ok(self
-            .send_and_wait(VpnServiceCommand::GetAutologinDeeplink, params)
+            .send_and_wait(
+                VpnServiceCommand::GetAutologinDeeplink,
+                ClientRequest::new(None, params),
+            )
             .await?
             .map_err(NymVpnServiceCommandInnerError::Account)?)
     }

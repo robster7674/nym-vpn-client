@@ -205,12 +205,19 @@ fun NavBar(
 			)
 
 			route.startsWith(Route.Account::class.qualifiedName!!) -> NavBarState.WithBack(
-				titleRes = R.string.account_title,
+				titleRes = R.string.settings_your_account_title,
 				onBack = { navController.safePopBackStack() },
 			)
 
 			route.startsWith(Route.DeleteAccount::class.qualifiedName!!) -> NavBarState.WithBack(
 				titleRes = R.string.delete_account_title,
+				onBack = { navController.safePopBackStack() },
+			)
+
+			route.startsWith(Route.QrScan::class.qualifiedName!!) -> NavBarState.Hidden
+
+			route.startsWith(Route.PairingSignIn::class.qualifiedName!!) -> NavBarState.WithBack(
+				titleRes = R.string.pairing_sign_in_nav_title,
 				onBack = { navController.safePopBackStack() },
 			)
 

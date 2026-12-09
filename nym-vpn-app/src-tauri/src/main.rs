@@ -78,7 +78,7 @@ const APP_CONFIG_FILE: &str = "config.toml";
 const ENV_APP_NOSPLASH: &str = "APP_NOSPLASH";
 const VPND_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_SENTRY_ENABLED: bool = false;
-const DEFAULT_NETSTATS_ENABLED: bool = true;
+const DEFAULT_NETSTATS_ENABLED: bool = false;
 const DEFAULT_BRIDGE_MODE: BridgeMode = BridgeMode::Off;
 const DEFAULT_DEBUG_LOGGING: bool = true;
 
@@ -341,6 +341,7 @@ async fn main() -> Result<()> {
             tunnel::set_node,
             tunnel::set_bridge_mode,
             tunnel::set_fronting_mode,
+            tunnel::set_transport_preference,
             tunnel::set_profile,
             tunnel::get_default_dns,
             tunnel::set_custom_dns,

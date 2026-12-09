@@ -110,6 +110,18 @@ pub enum VpnError {
 
     #[error("failed to link privy account: {details}")]
     LinkPrivyAccount { details: String },
+
+    #[error("rate limited")]
+    RateLimited,
+
+    #[error("invalid free pass")]
+    FreepassInvalid,
+
+    #[error("free pass already redeemed")]
+    FreepassAlreadyRedeemed,
+
+    #[error("recurring subscription active")]
+    RecurringSubscriptionActive,
 }
 
 impl From<HttpClientError> for VpnError {
@@ -154,12 +166,19 @@ impl From<AccountCommandError> for VpnError {
             }
             AccountCommandError::DeeplinkError(message) => Self::DeeplinkError { details: message },
             AccountCommandError::InvalidPublicKey(err) => Self::InvalidPublicKey { details: err },
+            error @ AccountCommandError::UserPresenceRequired => Self::InternalError {
+                details: error.to_string(),
+            },
             AccountCommandError::PairingNotStarted => Self::PairingNotStarted,
             AccountCommandError::PairingSessionIdMismatch => Self::PairingSessionIdMismatch,
             AccountCommandError::NoPairingSharedSecret => Self::NoPairingSharedSecret,
             AccountCommandError::PairingDerivingSharedSecret(err) => {
                 Self::PairingDerivingSharedSecret { details: err }
             }
+            AccountCommandError::RateLimited => Self::RateLimited,
+            AccountCommandError::FreepassInvalid => Self::FreepassInvalid,
+            AccountCommandError::FreepassAlreadyRedeemed => Self::FreepassAlreadyRedeemed,
+            AccountCommandError::RecurringSubscriptionActive => Self::RecurringSubscriptionActive,
         }
     }
 }

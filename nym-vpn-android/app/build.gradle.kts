@@ -62,7 +62,10 @@ gross {
 
 android {
 	namespace = Constants.APP_ID
-	compileSdk = Constants.COMPILE_SDK
+	compileSdk {
+		version = release(Constants.COMPILE_SDK) { minorApiLevel = Constants.COMPILE_SDK_MINOR }
+	}
+	ndkVersion = Constants.NDK_VERSION
 
 	androidResources {
 		generateLocaleConfig = true
@@ -163,6 +166,9 @@ android {
 			dimension = Constants.TYPE
 			proguardFile("proguard-rules.pro")
 			buildConfigField("String", Constants.FLAVOR, "\"${Constants.GENERAL}\"")
+			ndk {
+				debugSymbolLevel = "FULL"
+			}
 		}
 		create(Constants.MOCK) {
 			dimension = Constants.TYPE
@@ -186,9 +192,6 @@ android {
 	packaging {
 		resources {
 			excludes += "/META-INF/{AL2.0,LGPL2.1}"
-		}
-		jniLibs {
-			keepDebugSymbols.add("**/*.so")
 		}
 	}
 }
@@ -228,6 +231,7 @@ dependencies {
 	implementation(project(":connectivity"))
 	implementation(project(":logcatter"))
 	implementation(project(":billing"))
+	implementation(project(":qrscanner"))
 	implementation(libs.androidx.lifecycle.process)
 	coreLibraryDesugaring(libs.com.android.tools.desugar)
 
@@ -266,7 +270,7 @@ dependencies {
 
 	// navigation
 	implementation(libs.androidx.navigation.compose)
-	implementation(libs.androidx.hilt.navigation.compose)
+	implementation(libs.androidx.hilt.lifecycle.viewmodel.compose)
 
 	// hilt
 	implementation(libs.hilt.android)

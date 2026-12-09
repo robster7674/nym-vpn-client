@@ -1,0 +1,10 @@
+# A dense plan for a short-lived test account: the last five releases oldest first, so each report compares a release
+# with the one before it, then develop with its planted regressions. About 2 h per clean line, 20 min per plant line.
+nym-vpn-v2026.13.1 clean
+nym-vpn-v2026.14.0 clean
+nym-vpn-v2026.15.3 clean
+nym-vpn-v2026.16.1 clean
+nym-vpn-v2026.17.0 clean
+upstream/develop clean
+upstream/develop plant-connect-sleep
+upstream/develop plant-packet-alloc

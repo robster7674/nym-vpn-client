@@ -143,7 +143,10 @@ impl SyncingNetworkState {
                         Ok(None)
                     }
                     Err(_elapsed) => {
-                        tracing::warn!("optimistic account summary sync timed out");
+                        tracing::warn!(
+                            skip_sentry = true,
+                            "optimistic account summary sync timed out"
+                        );
                         Ok(None)
                     }
                 }
@@ -221,10 +224,14 @@ impl<C: ConnectivityMonitor> AccountControllerStateHandler<C> for SyncingNetwork
             }
             Some(command) = command_rx.recv() => {
                 match command {
-                    AccountCommand::CreateAccount(return_sender) => return_sender.send(Err(AccountCommandError::ExistingAccount)),
+                    AccountCommand::CreateAccount(return_sender, _) => return_sender.send(Err(AccountCommandError::ExistingAccount)),
                     AccountCommand::StoreAccount(return_sender, _) => return_sender.send(Err(AccountCommandError::ExistingAccount)),
                     AccountCommand::RegisterAccount(return_sender, account, platform) => {
                         let res = handler::handle_register_account(shared_state, account, platform).await;
+                        return_sender.send(res);
+                    }
+                    AccountCommand::RedeemFreepass(return_sender, account, code) => {
+                        let res = handler::handle_redeem_freepass(shared_state, account, code).await;
                         return_sender.send(res);
                     }
                     AccountCommand::ForgetAccount(return_sender) => {

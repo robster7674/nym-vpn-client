@@ -65,6 +65,9 @@ impl From<lib::AccountCommandError> for BackendError {
             lib::AccountCommandError::InvalidPublicKey(e) => {
                 BackendError::internal_with_detail("invalid pairing public key", e)
             }
+            lib::AccountCommandError::UserPresenceRequired => {
+                BackendError::internal("user presence required", None)
+            }
             lib::AccountCommandError::PairingNotStarted => {
                 BackendError::internal("pairing process not started", None)
             }
@@ -76,6 +79,16 @@ impl From<lib::AccountCommandError> for BackendError {
             }
             lib::AccountCommandError::PairingDerivingSharedSecret(e) => {
                 BackendError::internal_with_detail("failed to derive pairing shared secret", e)
+            }
+            lib::AccountCommandError::RateLimited => BackendError::internal("rate limited", None),
+            lib::AccountCommandError::FreepassInvalid => {
+                BackendError::internal("invalid free pass", None)
+            }
+            lib::AccountCommandError::FreepassAlreadyRedeemed => {
+                BackendError::internal("free pass already redeemed", None)
+            }
+            lib::AccountCommandError::RecurringSubscriptionActive => {
+                BackendError::internal("recurring subscription active", None)
             }
         }
     }
@@ -137,6 +150,9 @@ impl From<lib::VpnApiError> for BackendError {
                 None,
             ),
             lib::VpnApiError::Response(response) => BackendError::from(response),
+            lib::VpnApiError::Other(msg) => {
+                BackendError::internal(&format!("VPN API error: {msg}"), None)
+            }
         }
     }
 }

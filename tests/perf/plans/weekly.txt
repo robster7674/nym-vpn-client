@@ -1,0 +1,5 @@
+# The steady-state weekly plan: upstream's develop (the fork's own lags behind it), its same-commit control (repeat 2
+# of each scenario), and both planted regressions.
+upstream/develop clean
+upstream/develop plant-connect-sleep
+upstream/develop plant-packet-alloc

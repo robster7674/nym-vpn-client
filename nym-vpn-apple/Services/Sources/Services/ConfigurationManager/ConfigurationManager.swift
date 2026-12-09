@@ -190,10 +190,11 @@ import PathManager
     private func applyEnvChange(to env: Env) async {
         guard isSantaClaus else { return }
         do {
-            self.currentEnv = env
 #if os(macOS)
+            // Saved only after the daemon switches.
             try await grpcManager.switchEnvironment(to: env.rawValue)
 #endif
+            self.currentEnv = env
             try await self.configure()
 #if os(iOS)
             guard lastConfiguredEnvString == currentEnvString else {
@@ -288,9 +289,6 @@ private extension ConfigurationManager {
         )
         logger.info("Configured environment: \(currentEnvString)")
         lastConfiguredEnvString = currentEnvString
-#else
-        try? await updateErrorReportingIfNeeded()
-        try? await updateNetworkStatisticsIfNeeded()
 #endif
         updateAccountLinks()
         updateCompatibilityVersions()
@@ -323,14 +321,4 @@ private extension ConfigurationManager {
             }
         }
     }
-
-#if os(macOS)
-    func updateErrorReportingIfNeeded() async throws {
-        try await grpcManager.updateErrorReportingIfNeeded(with: appSettings.isErrorReportingOn)
-    }
-
-    func updateNetworkStatisticsIfNeeded() async throws {
-        try await grpcManager.updateNetworkStatisticsIfNeeded(with: appSettings.isStatisticsEnabled)
-    }
-#endif
 }

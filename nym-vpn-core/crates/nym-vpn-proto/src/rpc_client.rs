@@ -13,8 +13,8 @@ use nym_vpn_lib_types::SplitApp;
 use nym_vpn_lib_types::SplitTunnelExcludedProcessList;
 use nym_vpn_lib_types::{
     AccountBalanceResponse, AccountCommandResponse, AccountControllerState, AppCompatibility,
-    AutologinResponse, AvailableTickets, BridgeMode, DiagnosticReport, DnsServer, EntryPoint,
-    ExitPoint, FeatureFlags, FrontingMode, Gateway, GetDeeplinkParams, HttpRpcSettings,
+    AutologinResponse, AvailableTickets, BridgeMode, BridgeTransport, DiagnosticReport, DnsServer,
+    EntryPoint, ExitPoint, FeatureFlags, FrontingMode, Gateway, GetDeeplinkParams, HttpRpcSettings,
     ListGatewaysOptions, LogPath, LookupGatewayFilters, NetworkStatisticsIdentity, NymVpnDevice,
     NymVpnUsage, ParsedAccountLinks, PrivyDerivationMessage, ProfileOptions, QrPairingConfirmation,
     QrUrl, RecentGateways, RegistrationReport, Socks5Settings, Socks5Status, StoreAccountRequest,
@@ -197,6 +197,24 @@ impl RpcClient {
         Ok(())
     }
 
+    pub async fn set_auto_connect(&mut self, auto_connect: bool) -> Result<()> {
+        self.0
+            .set_auto_connect(auto_connect)
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+        Ok(())
+    }
+
+    pub async fn set_enable_quad9(&mut self, enable: bool) -> Result<()> {
+        self.0
+            .set_enable_quad9(enable)
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+        Ok(())
+    }
+
     pub async fn set_enable_custom_dns(&mut self, enable: bool) -> Result<()> {
         self.0
             .set_enable_custom_dns(enable)
@@ -273,10 +291,37 @@ impl RpcClient {
         Ok(())
     }
 
+    pub async fn authorize(&mut self, authorization: Vec<u8>) -> Result<()> {
+        self.0
+            .authorize(proto::AuthorizeRequest { authorization })
+            .await
+            .map_err(Error::Rpc)?;
+        Ok(())
+    }
+
+    pub async fn deauthorize(&mut self) -> Result<()> {
+        self.0.deauthorize(()).await.map_err(Error::Rpc)?;
+        Ok(())
+    }
+
     pub async fn set_fronting_mode(&mut self, fronting_mode: FrontingMode) -> Result<()> {
         self.0
             .set_fronting_mode(proto::FrontingModeRequest {
                 mode: proto::FrontingModes::from(fronting_mode).into(),
+            })
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+        Ok(())
+    }
+
+    pub async fn set_transport_preference(
+        &mut self,
+        transport_preference: Option<BridgeTransport>,
+    ) -> Result<()> {
+        self.0
+            .set_transport_preference(proto::TransportPreferenceRequest {
+                transport: transport_preference.map(|t| proto::BridgeTransport::from(t) as i32),
             })
             .await
             .map_err(Error::Rpc)?
@@ -708,6 +753,31 @@ impl RpcClient {
         AccountCommandResponse::try_from(response).map_err(Error::InvalidResponse)
     }
 
+    pub async fn create_account(
+        &mut self,
+        freepass: Option<String>,
+    ) -> Result<AccountCommandResponse> {
+        let response = self
+            .0
+            .create_account(proto::CreateAccountRequest { freepass })
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+
+        AccountCommandResponse::try_from(response).map_err(Error::InvalidResponse)
+    }
+
+    pub async fn redeem_freepass(&mut self, code: String) -> Result<AccountCommandResponse> {
+        let response = self
+            .0
+            .redeem_freepass(code)
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+
+        AccountCommandResponse::try_from(response).map_err(Error::InvalidResponse)
+    }
+
     pub async fn start_pairing(&mut self) -> Result<QrUrl> {
         let response = self
             .0
@@ -1126,6 +1196,16 @@ pub enum Error {
     #[cfg(not(target_os = "linux"))]
     #[error("Authentication is required to access the daemon.")]
     AuthenticationRequired,
+}
+
+impl Error {
+    /// Whether the daemon requires the user to be present before performing the request.
+    ///
+    /// Not to be confused with [`Error::AuthenticationRequired`], which is returned when the
+    /// client is not allowed to connect to the daemon.
+    pub fn is_user_presence_required(&self) -> bool {
+        matches!(self, Error::Rpc(status) if status.code() == tonic::Code::Unauthenticated)
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

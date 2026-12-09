@@ -11,6 +11,13 @@ import net.nymtech.vpn.model.config.ConfigResult
 import net.nymtech.vpn.model.config.CoreVpnConfig
 import net.nymtech.vpn.model.connect.ConnectInitRequest
 import net.nymtech.vpn.model.connect.ConnectResult
+import net.nymtech.vpn.model.account.CreateAccountError
+import net.nymtech.vpn.model.account.CreateAccountResult
+import net.nymtech.vpn.model.freepass.FreepassError
+import net.nymtech.vpn.model.freepass.FreepassResult
+import net.nymtech.vpn.model.pairing.PairingCommandResult
+import net.nymtech.vpn.model.pairing.PairingError
+import nym_vpn_lib.NymVpnServiceCommandSender
 import nym_vpn_lib_types.AccountControllerState
 import nym_vpn_lib_types.AppCompatibility
 import nym_vpn_lib_types.AutologinResponse
@@ -20,6 +27,8 @@ import nym_vpn_lib_types.GatewayType
 import nym_vpn_lib_types.GetDeeplinkParams
 import nym_vpn_lib_types.ListGatewaysOptions
 import nym_vpn_lib_types.ParsedAccountLinks
+import nym_vpn_lib_types.QrPairingConfirmation
+import nym_vpn_lib_types.QrUrl
 import nym_vpn_lib_types.RegisterAccountRequest
 import nym_vpn_lib_types.StoreAccountRequest
 import nym_vpn_lib_types.StoredAccountMode
@@ -32,7 +41,7 @@ import timber.log.Timber
 /**
  * API implementation. Delegates to VpnCoreController.
  */
-internal class VpnServiceApiImpl(private val core: VpnCoreController, override val events: Flow<VpnServiceEvent>) : VpnServiceApi {
+internal class VpnServiceApiImpl(private val core: VpnCoreController, override val events: Flow<VpnServiceEvent>, private val lockdownProbe: () -> Boolean? = { null }) : VpnServiceApi {
 
 	companion object {
 		private const val TAG = "core-vpn"
@@ -41,6 +50,8 @@ internal class VpnServiceApiImpl(private val core: VpnCoreController, override v
 	override suspend fun init(request: ConnectInitRequest): ConnectResult = core.init(request)
 
 	override fun getState(): Tunnel.State = core.state
+
+	override fun systemBlocksWithoutVpn(): Boolean? = lockdownProbe()
 
 	override suspend fun getConfig(): CoreVpnConfig = core.getConfig()
 
@@ -61,18 +72,23 @@ internal class VpnServiceApiImpl(private val core: VpnCoreController, override v
 	}
 
 	override suspend fun removeMnemonic() {
+		core.awaitCoreNotDisconnecting()
 		core.requireCoreSender { it.forgetAccount() }
 	}
 
 	override suspend fun deleteAccount() {
+		core.awaitCoreNotDisconnecting()
 		core.requireCoreSender { it.deleteAccount() }
 	}
 
 	override suspend fun getStoredMnemonic(): String = core.requireCoreSender { it.getStoredMnemonic() }
 
-	override suspend fun createAccount() {
+	override suspend fun createAccount(freepass: String?): CreateAccountResult {
 		Timber.tag(TAG).d("createAccount requested")
-		core.requireCoreSender { it.createAccount() }
+		return core.withCoreSenderResult(FreepassError, { CreateAccountResult.Failed(CreateAccountError.from(it)) }) {
+			it.createAccount(freepass)
+			CreateAccountResult.Created
+		}
 	}
 
 	override suspend fun registerAccount(token: String?): String {
@@ -131,4 +147,20 @@ internal class VpnServiceApiImpl(private val core: VpnCoreController, override v
 	override suspend fun setGatewayIndependenceEnabled(enabled: Boolean) {
 		core.tryWithCoreSender { it.setEnableGatewayIndependence(enabled) }
 	}
+
+	override suspend fun startPairing(): PairingCommandResult<QrUrl> = pairingCall { PairingCommandResult.Ok(it.startPairing()) }
+
+	override suspend fun scannedPairingKey(publicKey: String): PairingCommandResult<QrPairingConfirmation> = pairingCall { PairingCommandResult.Ok(it.scannedKey(publicKey)) }
+
+	override suspend fun verifiedPairingPin(sessionId: UInt): PairingCommandResult<Unit> = pairingCall { PairingCommandResult.Ok(it.verifiedPairingPin(sessionId)) }
+
+	override suspend fun cancelPairing(): PairingCommandResult<Unit> = pairingCall { PairingCommandResult.Ok(it.cancelPairingProcess()) }
+
+	override suspend fun redeemFreepass(code: String): FreepassResult = core.withCoreSenderResult(FreepassError, FreepassResult::Failed) {
+		it.redeemFreepass(code)
+		FreepassResult.Redeemed
+	}
+
+	private suspend fun <T> pairingCall(block: suspend (NymVpnServiceCommandSender) -> PairingCommandResult<T>): PairingCommandResult<T> =
+		core.withCoreSenderResult(PairingError, { PairingCommandResult.Failed(it) }, block)
 }

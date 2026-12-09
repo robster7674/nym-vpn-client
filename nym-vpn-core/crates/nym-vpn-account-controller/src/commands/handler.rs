@@ -79,9 +79,19 @@ pub(crate) async fn handle_store_account<C: ConnectivityMonitor>(
 
 pub(crate) async fn handle_create_account<C: ConnectivityMonitor>(
     shared_state: &mut SharedAccountState<C>,
+    freepass: Option<String>,
 ) -> Result<(), AccountCommandError> {
     let (vpn_account, mnemonic) =
         VpnAccount::generate_new().map_err(AccountCommandError::internal)?;
+
+    // Redeemed before storing, so a rejected free pass leaves no account behind.
+    if let Some(code) = freepass {
+        shared_state
+            .vpn_api_client
+            .redeem_freepass(&vpn_account, code)
+            .await?;
+        tracing::debug!("Free pass redeemed, account registered with API");
+    }
 
     let (tx, rx) = ReturnSender::new();
     shared_state
@@ -119,6 +129,23 @@ pub(crate) async fn handle_register_account<C: ConnectivityMonitor>(
     tracing::debug!("Account registered with API");
 
     Ok(RegisterAccountResponse { account_token })
+}
+
+pub(crate) async fn handle_redeem_freepass<C: ConnectivityMonitor>(
+    shared_state: &mut SharedAccountState<C>,
+    account: StorableAccount,
+    code: String,
+) -> Result<(), AccountCommandError> {
+    let vpn_account = VpnAccount::try_from(account)
+        .map_err(|e| AccountCommandError::InvalidMnemonic(e.to_string()))?;
+    shared_state
+        .vpn_api_client
+        .redeem_freepass(&vpn_account, code)
+        .await?;
+
+    tracing::debug!("Free pass redeemed, account registered with API");
+
+    Ok(())
 }
 
 pub(crate) async fn handle_forget_account<C: ConnectivityMonitor>(

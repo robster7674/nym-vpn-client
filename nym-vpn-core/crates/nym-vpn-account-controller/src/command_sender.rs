@@ -53,6 +53,19 @@ impl AccountCommandSender {
         rx.await.map_err(AccountCommandError::internal)?
     }
 
+    #[instrument(skip(self, account, code))]
+    pub async fn redeem_freepass(
+        &self,
+        account: StorableAccount,
+        code: String,
+    ) -> Result<(), AccountCommandError> {
+        let (tx, rx) = ReturnSender::new();
+        self.command_tx
+            .send(AccountCommand::RedeemFreepass(tx, account, code))
+            .map_err(AccountCommandError::internal)?;
+        rx.await.map_err(AccountCommandError::internal)?
+    }
+
     #[instrument(skip(self))]
     pub async fn link_account(
         &self,
@@ -113,11 +126,14 @@ impl AccountCommandSender {
         rx.await.map_err(AccountCommandError::internal)?
     }
 
-    #[instrument(skip(self))]
-    pub async fn create_account_command(&self) -> Result<(), AccountCommandError> {
+    #[instrument(skip_all)]
+    pub async fn create_account_command(
+        &self,
+        freepass: Option<String>,
+    ) -> Result<(), AccountCommandError> {
         let (tx, rx) = ReturnSender::new();
         self.command_tx
-            .send(AccountCommand::CreateAccount(tx))
+            .send(AccountCommand::CreateAccount(tx, freepass))
             .map_err(AccountCommandError::internal)?;
         rx.await.map_err(AccountCommandError::internal)??;
         Ok(())
@@ -258,6 +274,18 @@ impl AccountCommandSender {
         rx.await.map_err(AccountCommandError::internal)?
     }
 
+    /// Redeems a free pass code on the account. The subscription arrives with the next sync.
+    #[instrument(skip(self, code))]
+    pub async fn apply_freepass(&self, code: String) -> Result<(), AccountCommandError> {
+        let (tx, rx) = ReturnSender::new();
+        self.command_tx
+            .send(AccountCommand::Common(CommonCommand::ApplyFreepass(
+                tx, code,
+            )))
+            .map_err(AccountCommandError::internal)?;
+        rx.await.map_err(AccountCommandError::internal)?
+    }
+
     /// The denying Apple introductory-offer token, or `None` when Apple's own rule should decide.
     #[instrument(skip(self, product_id, transaction_id))]
     pub async fn check_apple_intro_offer_eligibility(
@@ -316,7 +344,7 @@ impl AccountCommandSender {
         rx.await.map_err(AccountCommandError::internal)?
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all)]
     pub async fn derive_deeplink_mnemonic(
         &self,
         deeplink_callback_url: String,

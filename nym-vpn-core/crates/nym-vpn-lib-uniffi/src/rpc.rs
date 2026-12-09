@@ -12,13 +12,15 @@ use tokio_util::sync::CancellationToken;
 use nym_common::ErrorExt;
 use nym_vpn_lib_types::{
     AccountCommandError, AccountControllerState, AppCompatibility, AutologinResponse, BridgeMode,
-    DnsServer, EntryPoint, ExitPoint, FeatureFlags, FrontingMode, Gateway, GatewayType,
-    GetDeeplinkParams, HttpRpcSettings, LogPath, MixnetTrafficConfig, NymVpnDevice, NymVpnUsage,
-    ParsedAccountLinks, PrivyDerivationMessage, Profile, RecentGateways, Socks5Settings,
-    Socks5Status, SplitApp, SplitTunnelExcludedProcessList, StoreAccountRequest, StoredAccountMode,
-    SystemMessage, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
-    VpnServiceInfo,
+    BridgeTransport, DnsServer, EntryPoint, ExitPoint, FeatureFlags, FrontingMode, Gateway,
+    GatewayType, GetDeeplinkParams, HttpRpcSettings, LogPath, MixnetTrafficConfig, NymVpnDevice,
+    NymVpnUsage, ParsedAccountLinks, PrivyDerivationMessage, Profile, QrUrl, RecentGateways,
+    Socks5Settings, Socks5Status, SplitApp, SplitTunnelExcludedProcessList, StoreAccountRequest,
+    StoredAccountMode, SystemMessage, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary,
+    VpnServiceConfig, VpnServiceInfo,
 };
+
+use crate::authorization_token::AuthorizationToken;
 
 #[derive(Clone, uniffi::Object)]
 struct RpcClient {
@@ -173,6 +175,17 @@ impl RpcClient {
 
     pub async fn set_fronting_mode(&self, fronting_mode: FrontingMode) -> Result<()> {
         self.inner.clone().set_fronting_mode(fronting_mode).await?;
+        Ok(())
+    }
+
+    pub async fn set_transport_preference(
+        &self,
+        transport_preference: Option<BridgeTransport>,
+    ) -> Result<()> {
+        self.inner
+            .clone()
+            .set_transport_preference(transport_preference)
+            .await?;
         Ok(())
     }
 
@@ -333,10 +346,47 @@ impl RpcClient {
     }
 
     pub async fn deeplink_store_account(&self, deeplink_callback_url: String) -> Result<()> {
-        self.inner
+        let response = self
+            .inner
             .clone()
             .deeplink_store_account(deeplink_callback_url)
             .await?;
+        if let Some(err) = response.error {
+            Err(RpcError::from(Arc::new(err)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn create_account(&self, freepass: Option<String>) -> Result<()> {
+        let response = self.inner.clone().create_account(freepass).await?;
+        if let Some(err) = response.error {
+            Err(RpcError::from(Arc::new(err)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn redeem_freepass(&self, code: String) -> Result<()> {
+        let response = self.inner.clone().redeem_freepass(code).await?;
+        if let Some(err) = response.error {
+            Err(RpcError::from(Arc::new(err)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn start_pairing(&self) -> Result<QrUrl> {
+        Ok(self.inner.clone().start_pairing().await?)
+    }
+
+    pub async fn verified_pairing_pin(&self, session_id: u32) -> Result<()> {
+        self.inner.clone().verified_pairing_pin(session_id).await?;
+        Ok(())
+    }
+
+    pub async fn cancel_pairing_process(&self) -> Result<()> {
+        self.inner.clone().cancel_pairing_process().await?;
         Ok(())
     }
 
@@ -497,6 +547,20 @@ impl RpcClient {
         self.inner.clone().set_profile(profile_options).await?;
         Ok(())
     }
+
+    /// Authorize account operations with the token obtained from [`AuthorizationToken::new`].
+    ///
+    /// The token is held until the daemon has verified it.
+    pub async fn authorize(&self, token: Arc<AuthorizationToken>) -> Result<()> {
+        self.inner.clone().authorize(token.bytes().to_vec()).await?;
+        Ok(())
+    }
+
+    /// Revoke the authorization granted with [`Self::authorize`].
+    pub async fn deauthorize(&self) -> Result<()> {
+        self.inner.clone().deauthorize().await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -534,6 +598,12 @@ impl RpcError {
             InnerRpcError::AccountCommand(err) => Some(err.as_ref().clone()),
             _ => None,
         }
+    }
+
+    /// Whether the daemon requires the user to be present. Confirm it with
+    /// [`AuthorizationToken`] and [`RpcClient::authorize`] before retrying.
+    pub fn is_user_presence_required(&self) -> bool {
+        matches!(&self.inner, InnerRpcError::RpcError(err) if err.is_user_presence_required())
     }
 
     /// Print the underlying error chain

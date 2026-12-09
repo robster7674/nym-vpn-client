@@ -7,10 +7,7 @@ use std::{
     net::IpAddr,
 };
 
-use crate::{
-    error::VpnApiClientError, network_compatibility::NetworkCompatibility,
-    request::SharePairSecretBody,
-};
+use crate::{error::VpnApiClientError, network_compatibility::NetworkCompatibility};
 use itertools::Itertools;
 use nym_contracts_common::Percent;
 use nym_credential_proxy_requests::api::v1::ticketbook::models::TicketbookWalletSharesResponse;
@@ -702,6 +699,33 @@ impl NymErrorResponse {
     pub fn is_account_not_found(&self) -> bool {
         self.status == "access_denied" && self.message == "Account not found"
     }
+
+    pub fn is_freepass_invalid(&self) -> bool {
+        self.has_message_id(&[
+            "nym-vpn-website.public-api.redeem-freepass.invalid",
+            "nym-vpn-website.public-api.apply-freepass.invalid-code",
+        ])
+    }
+
+    pub fn is_freepass_already_redeemed(&self) -> bool {
+        self.has_message_id(&[
+            "nym-vpn-website.public-api.redeem-freepass.already-redeemed",
+            "nym-vpn-website.public-api.apply-freepass.already-redeemed",
+        ])
+    }
+
+    pub fn is_recurring_subscription_active(&self) -> bool {
+        self.has_message_id(&[
+            "nym-vpn-website.public-api.create-subscription.subscription-already-exists",
+        ])
+    }
+
+    // Each error type shares one message ID; its `code_reference_id` differs per code path.
+    fn has_message_id(&self, ids: &[&str]) -> bool {
+        self.message_id
+            .as_deref()
+            .is_some_and(|message_id| ids.contains(&message_id))
+    }
 }
 
 impl fmt::Display for NymErrorResponse {
@@ -856,31 +880,6 @@ pub struct NymWellknownDiscoveryItem {
 pub struct NymUserGeoIpLocationResponse {
     pub ip: String,
     pub location: Location,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NymVpnPairingResponse {
-    pub ttl_seconds: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NymVpnPairingFinalisedResponse {
-    pub pin_code: String,
-    pub remote_pub_key: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NymVpnPairingCheckResponse {
-    pub inner: Option<NymVpnPairingFinalisedResponse>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NymVpnGetPairingSecretResponse {
-    pub inner: Option<SharePairSecretBody>,
 }
 
 pub type RegisteredNetworksResponse = HashSet<String>;

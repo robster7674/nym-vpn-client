@@ -18,6 +18,8 @@ on:
 
 env:
   HOMEBREW_NO_ANALYTICS: 1
+  GIT_USER: NYM CI
+  GIT_EMAIL: ci@nymtech.net
 
 jobs:
   macos-updater:
@@ -253,7 +255,7 @@ jobs:
           echo "appcast_item=$APP_CAST_ITEM" >> $GITHUB_OUTPUT
 
       - name: Checkout nym-websites
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           repository: nymtech/nym-websites
@@ -264,7 +266,6 @@ jobs:
         working-directory: nym-websites
         env:
           ITEM_FILE: ${{ steps.sign_update.outputs.appcast_item }}
-          SHORT_VERSION: ${{ steps.pkg_me.outputs.short_version }}
         run: |
           set -euo pipefail
 
@@ -287,10 +288,12 @@ jobs:
           git diff
 
       - name: Create PR in nym-websites
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         id: pr
         with:
           token: ${{ secrets.WEB_REPO_TOKEN_FOR_APPCAST }}
+          author: ${{ env.GIT_USER }} <${{ env.GIT_EMAIL }}>
+          committer: ${{ env.GIT_USER }} <${{ env.GIT_EMAIL }}>
           path: nym-websites
           commit-message: Update Appcast.xml with v${{ steps.pkg_metadata.outputs.short_version }}
           title: Update Appcast.xml with v${{ steps.pkg_metadata.outputs.short_version }}
