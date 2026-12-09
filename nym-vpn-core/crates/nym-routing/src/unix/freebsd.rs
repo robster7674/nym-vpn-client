@@ -1117,6 +1117,71 @@ mod tests {
         ifconfig(&["tun9", "destroy"]);
     }
 
+    /// Re-adds routes on refresh and undoes only the failed batch, requires root.
+    #[tokio::test]
+    #[ignore = "changes the routing table of the machine, requires root"]
+    async fn reapplies_routes_and_undoes_failed_batches() {
+        use crate::{Node, RouteManagerHandle};
+
+        let ifconfig = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/sbin/ifconfig")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        ifconfig(&["tun6", "create"]);
+        ifconfig(&["tun6", "inet", "10.6.6.1", "10.6.6.2", "up"]);
+        let via_tunnel = |prefix: &str| {
+            RequiredRoute::new(
+                prefix.parse().unwrap(),
+                Node::new("10.6.6.2".parse().unwrap(), "tun6".to_owned()),
+            )
+        };
+
+        let manager = RouteManagerHandle::spawn().await.unwrap();
+        manager
+            .add_routes(HashSet::from([
+                via_tunnel("198.51.100.0/24"),
+                RequiredRoute::new("203.0.113.6/32".parse().unwrap(), NetNode::DefaultNode),
+            ]))
+            .await
+            .unwrap();
+
+        // Refreshing removes and re-adds every route. Commands run in order, so the next
+        // request waits for the refresh.
+        manager.refresh_routes().unwrap();
+        manager.get_default_routes().await.unwrap();
+        let refreshed = route_get("198.51.100.7");
+        assert!(refreshed.contains("interface: tun6"), "{refreshed}");
+
+        // One route of the batch cannot be added, so none of the batch stays.
+        let result = manager
+            .add_routes(HashSet::from([
+                via_tunnel("192.0.2.0/25"),
+                RequiredRoute::new(
+                    "192.0.2.128/25".parse().unwrap(),
+                    Node::device("nonexistent9".to_owned()),
+                ),
+            ]))
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(!route_get("192.0.2.7").contains("interface: tun6"));
+        // Routes of earlier batches stay.
+        assert!(route_get("198.51.100.7").contains("interface: tun6"));
+
+        // Routes through a tunnel that is gone cannot be re-added, which is logged.
+        ifconfig(&["tun6", "destroy"]);
+        manager.refresh_routes().unwrap();
+        manager.get_default_routes().await.unwrap();
+        assert!(!route_get("198.51.100.7").contains("interface: tun6"));
+
+        manager.clear_routes().unwrap();
+        manager.stop().await;
+    }
+
     /// A route that already exists is taken over only if it is the same route, requires root.
     #[tokio::test]
     #[ignore = "changes the routing table of the machine, requires root"]
