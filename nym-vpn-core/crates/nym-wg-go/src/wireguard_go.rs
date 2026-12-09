@@ -182,7 +182,7 @@ impl Tunnel {
     #[cfg(not(windows))]
     fn start_with_tun(config: Config, tun_fd: OwnedFd) -> Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-        let interface_mtu = config.interface.mtu;
+        let interface_mtu = config.interface.mtu as GoInt;
         let uapi_config = config.into_uapi_config();
         let settings = CStr::from_bytes_with_nul(&uapi_config)
             .map_err(|_| Error::ConvertToCString("uapi config"))?;
@@ -191,9 +191,9 @@ impl Tunnel {
             wgTurnOn(
                 // note: not all platforms accept mtu = 0
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-                i32::from(interface_mtu),
+                interface_mtu,
                 settings.as_ptr(),
-                tun_fd.into_raw_fd(),
+                go_fd(tun_fd.into_raw_fd()),
                 wg_logger_callback,
                 std::ptr::null_mut(),
             )
@@ -238,7 +238,7 @@ impl Tunnel {
                 interface_name_cstr.as_ptr(),
                 requested_guid_cstr.as_ptr(),
                 wintun_tunnel_type_cstr.as_ptr(),
-                i32::from(interface_mtu),
+                interface_mtu as GoInt,
                 settings.as_ptr(),
                 out_interface_name_ptr,
                 out_interface_luid_ptr,
@@ -288,7 +288,7 @@ impl Tunnel {
         let tunnel_handle = unsafe {
             wgTurnOnWithProxyFd(
                 settings.as_ptr(),
-                proxy_fd.into_raw_fd(),
+                go_fd(proxy_fd.into_raw_fd()),
                 i32::from(mtu),
                 wg_logger_callback,
                 std::ptr::null_mut(),
@@ -538,13 +538,29 @@ impl PeerBuilder {
     }
 }
 
+/// Go's `int`, which is as wide as a pointer: 64 bits on 64-bit targets, where an `i32` in its
+/// place leaves the upper half of the argument undefined.
+type GoInt = isize;
+
+/// The tun fd as `wgTurnOn` takes it: a Go `int`, except on iOS, where it is an `int32`.
+#[cfg(not(any(windows, target_os = "ios")))]
+fn go_fd(fd: RawFd) -> GoInt {
+    // Lossless: `RawFd` is an `i32`, and `isize` is at least as wide on these targets.
+    fd as GoInt
+}
+
+#[cfg(target_os = "ios")]
+fn go_fd(fd: RawFd) -> RawFd {
+    fd
+}
+
 unsafe extern "C" {
     /// Start a WireGuard tunnel using a raw proxy socket fd (Android only).
     /// Wraps the fd without calling TUNGETIFF so it works with Unix socket fds.
     #[cfg(target_os = "android")]
     unsafe fn wgTurnOnWithProxyFd(
         settings: *const c_char,
-        fd: RawFd,
+        fd: GoInt,
         mtu: i32,
         logging_callback: LoggingCallback,
         logging_context: *mut c_void,
@@ -553,9 +569,10 @@ unsafe extern "C" {
     /// Start the tunnel.
     #[cfg(not(windows))]
     unsafe fn wgTurnOn(
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))] mtu: i32,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))] mtu: GoInt,
         settings: *const c_char,
-        fd: RawFd,
+        #[cfg(not(target_os = "ios"))] fd: GoInt,
+        #[cfg(target_os = "ios")] fd: RawFd,
         logging_callback: LoggingCallback,
         logging_context: *mut c_void,
     ) -> i32;
@@ -566,7 +583,7 @@ unsafe extern "C" {
         interface_name: *const c_char,
         requested_guid: *const c_char,
         wintun_tunnel_type: *const c_char,
-        mtu: i32,
+        mtu: GoInt,
         settings: *const c_char,
         iface_name: *mut *mut c_char,
         iface_luid: *mut u64,

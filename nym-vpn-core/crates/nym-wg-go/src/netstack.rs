@@ -134,7 +134,7 @@ impl Tunnel {
             wgNetTurnOn(
                 local_addrs.as_ptr(),
                 dns_addrs.as_ptr(),
-                i32::from(interface_mtu),
+                interface_mtu as isize,
                 settings.as_ptr(),
                 wg_netstack_logger_callback,
                 std::ptr::null_mut(),
@@ -427,7 +427,8 @@ unsafe extern "C" {
     unsafe fn wgNetTurnOn(
         local_addresses: *const c_char,
         dns_addresses: *const c_char,
-        mtu: i32,
+        // Go's `int`, as wide as a pointer.
+        mtu: isize,
         settings: *const c_char,
         logging_callback: LoggingCallback,
         logging_context: *mut c_void,
