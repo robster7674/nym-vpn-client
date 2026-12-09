@@ -33,7 +33,56 @@ Not working, seen in the second retest (`~/wg1.log` on the VM):
 Not tested yet: mixnet mode, reconnect, network-change handling, IPv6 leak checks, anything on arm64 (the daemon builds
 and starts there, see #2, but no connect was tried).
 
-Not done: the two `unused` warnings in `nym-vpn-lib` (`let mut tun_config` at `lib.rs:1977`) and the clippy pass.
+## Changes after the retest (2026-12-09, not yet run on a VM)
+
+A code review of the branch found likely causes for items 1, 3 and 4 above. The fixes below are on the branch. They
+cross-compile and pass clippy for `x86_64-unknown-freebsd`, and their unit tests pass, but none of them has run on
+FreeBSD yet. Retest everything above, starting with items 1 and 3.
+
+- **Default route** (items 3 and 4, #13): `nym-routing` installed `0.0.0.0/0` through the tunnel with `route change`,
+  which overwrote the system default route, and later deleted it. A default route through the tunnel is now installed
+  as `0.0.0.0/1` + `128.0.0.0/1` (and `::/1` + `8000::/1`), so the system default route is never touched.
+- **Routing loop** (item 1): once the tunnel carried the default route, the 1-second poller took `tun1` as the new
+  system default and re-added the entry gateway's host route through the tunnel. Default routes are now read from
+  `netstat -rn` and tunnel interfaces are ignored.
+- **`TUNSIFHEAD`** (item 1): wireguard-go's `CreateTUNFromFile` does not put the tun device into IFHEAD mode, but its
+  `Read`/`Write` expect the 4-byte address family header, so every packet was shifted by 4 bytes. libwg now sets
+  `TUNSIFHEAD` before handing the fd to wireguard-go (`wireguard/libwg/tun_prepare_freebsd.go`). Worth reporting to
+  wireguard-go.
+- **Route polling**: replaced by a `PF_ROUTE` socket that wakes the manager on route, address and interface changes,
+  with a 60-second fallback poll.
+- **pf**:
+  - Only the states the new policy would not allow are killed, as on macOS. `pfctl -F states` cut every connection on
+    the host.
+  - The main ruleset is replaced only when pf is disabled or has no rules. A ruleset with rules of its own and no
+    `anchor "nym"` now fails the policy (`AnchorNotReferenced`) instead of being replaced and restored from
+    `/etc/pf.conf`, which would wipe a router's rules (OPNsense does not load its rules from `/etc/pf.conf`).
+  - `pass quick on lo0 all` comes first in the anchor, so the DNS block does not catch the local resolver.
+  - Rules left in the anchor by a crashed daemon are flushed when the firewall starts.
+- **DNS**: `*.nym` resolvconf records left by a crashed daemon are removed when the DNS monitor starts. Item 2 may be a
+  consequence of item 1; retest before changing the design.
+- **IPC**: the group check now also runs in debug builds (#5).
+- The two `unused mut` warnings are fixed and the daemon passes clippy for FreeBSD.
+
+Still to check on the VM: whether routes through a tun device disappear when the daemon dies (they should, with the
+device), and that a disconnect no longer hangs.
+
+### Cross-checking without a VM
+
+`cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):
+
+```sh
+rustup target add x86_64-unknown-freebsd
+mkdir -p ~/freebsd-sysroot && cd ~/freebsd-sysroot
+curl -O https://download.freebsd.org/releases/amd64/15.1-RELEASE/base.txz
+tar -xf base.txz ./usr/include ./usr/lib ./lib
+printf '#!/bin/sh\nexec clang --target=x86_64-unknown-freebsd15 --sysroot=%s "$@"\n' ~/freebsd-sysroot > ~/bin/fbsd-cc
+chmod +x ~/bin/fbsd-cc
+export CC_x86_64_unknown_freebsd=~/bin/fbsd-cc AR_x86_64_unknown_freebsd=llvm-ar
+cargo clippy --target x86_64-unknown-freebsd -p nym-vpnd -p nym-vpnc
+```
+
+Linking still needs a FreeBSD machine, because `libwg.a` is built with cgo there.
 
 ## Bugs found on the way, all fixed on the branch
 
@@ -45,9 +94,7 @@ Not done: the two `unused` warnings in `nym-vpn-lib` (`let mut tun_config` at `l
 
 ## Test environment
 
-- amd64: a FreeBSD 15.1 cloud VM.
-  SSH is allowed only from the dev machine.
-- arm64: the arm64 VM (t2a). Stop both VMs when idle.
+- amd64 and arm64: FreeBSD 15.1 cloud VMs. Access details are kept outside the repository. Stop both VMs when idle.
 - Source is `~/src/nym-vpn-client` on the VM. Build with `cargo build -p nym-vpnd -p nym-vpnc` in `nym-vpn-core`
   (debug build, about 3 minutes, binaries are 3 GB), then `sudo install` into `/usr/local/bin` and
   `sudo service nym_vpnd restart`. rc.d script: `crates/nym-vpnd/freebsd/nym_vpnd`.
@@ -59,20 +106,18 @@ Not done: the two `unused` warnings in `nym-vpn-lib` (`let mut tun_config` at `l
 - **The kill switch cuts your SSH session** as soon as the tunnel is up (inbound replies go out through the blocked
   interface). Always start a watchdog first, and never `kill` it unless disconnect has verifiably finished. In the second
   run the script killed its own watchdog after `disconnect` hung, which is why the VM stayed dark.
-- If the VM is unreachable and the serial log (`gcloud compute instances get-serial-port-output`) shows dhclient
-  `No route to host`, a reset is the only way back (`gcloud compute instances reset`). The disk survives.
+- If the VM is unreachable and its serial console log shows dhclient `No route to host`, a reset from the cloud
+  console is the only way back. The disk survives.
 - Do not trust `grep nym /var/log/messages`: the hostname contains `nym`.
 - The core dump from the crash is `/nym-vpnd.core` (346 MB, ELF64 `ET_CORE`, OSABI FreeBSD). Cores contain the account
   and WireGuard keys; treat them as secrets.
 
 ## Suggested order
 
-1. Fix the three not-working items above, in this order: disconnect hang (3), then traffic (1), then DNS (2). Each needs a
-   log line you can read; add logging first if the daemon is silent.
-2. Make the daemon repair its own mess (#13): on start, remove a stale `nym` anchor and restore saved routes and DNS.
+1. Build the branch on the VM and rerun the end-to-end script: traffic over IPv4 and IPv6 with IP literals, then DNS,
+   then disconnect. Each needs a log line you can read; add logging first if the daemon is silent.
+2. Kill the daemon while connected and check that the next start leaves no anchor rules, no `*.nym` resolvconf record
+   and no routes through a dead tun device (#13).
 3. Mixnet mode, then reconnect and network change (the checklist in #4).
 4. arm64 connect.
-5. Clean up: warnings and clippy, run the other platforms' `cargo check` (#9), then decide on #3 (pf anchor), #5
-   (peer credentials on a release build), #6 (`if_wg` instead of wireguard-go), #7 (routing socket instead of `route(8)`)
-   and #8 (split tunnelling).
-
+5. Decide on #6 (`if_wg` instead of wireguard-go) and #8 (split tunnelling).

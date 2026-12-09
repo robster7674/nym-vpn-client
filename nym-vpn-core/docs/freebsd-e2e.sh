@@ -1,7 +1,7 @@
 # usage: sh e2e2.sh <log-name> [nym-vpnc connect args...]
 # Runs a full connect/verify/disconnect cycle. A detached watchdog restores networking after 240s.
 LOG=~/$1.log; shift
-GW=10.164.0.1
+GW=${GW:-$(netstat -rn -f inet | awk '$1 == "default" { print $2; exit }')}
 exec > "$LOG" 2>&1
 restore() {
   sudo service nym_vpnd stop

@@ -32,9 +32,9 @@ Measured, not assumed (see section 6 for the log of results):
 - The code descends from Mullvad's `talpid-*` crates. Mullvad has no FreeBSD
   port either, so there is no upstream-of-upstream to copy from.
 
-The FreeBSD test machine for the compile loop is a cloud VM
-(FreeBSD 15.1-RELEASE amd64). A second target is
-FreeBSD 15.1-RELEASE aarch64 in UTM on an Apple Silicon Mac, for manual testing.
+The FreeBSD test machine for the compile loop is a cloud VM running FreeBSD
+15.1-RELEASE amd64. A second target is FreeBSD 15.1-RELEASE aarch64 in UTM on an
+Apple Silicon Mac, for manual testing.
 
 ## 3. Approach
 
@@ -45,9 +45,10 @@ Windows builds untouched.
 
 - Record the exact compile errors of `cargo check -p nym-vpnd -p nym-vpnc
   -p nym-socks5-proxy` on FreeBSD (section 6).
-- Establish the loop: edit on the dev machine in the worktree, push the branch,
+- Establish the loop: edit on a development machine, push the branch,
   `git pull && cargo check` on the VM. Cross `cargo check --target
-  x86_64-unknown-freebsd` on the dev machine if the toolchain can be installed there.
+  x86_64-unknown-freebsd` on the development machine, with a FreeBSD sysroot for
+  the C dependencies (see the handoff).
 - Acceptance: error list committed to this document.
 
 ### Phase 1: compile on FreeBSD, mixnet mode, no firewall/DNS/split-tunnel
@@ -117,8 +118,8 @@ Windows builds untouched.
 
 ## 5. Test plan
 
-- a cloud VM: FreeBSD 15.1-RELEASE amd64, compile and headless
-  tests. Stop the VM when idle.
+- Cloud VM, FreeBSD 15.1-RELEASE amd64: compile and headless tests. Stop the
+  VM when idle.
 - UTM VM (aarch64) on Apple Silicon Mac: manual connect, routing, DNS and
   kill-switch tests; also exercises a second architecture.
 - Every PR: existing Linux `cargo check` and unit tests unchanged.
