@@ -100,13 +100,26 @@ non-root user for IPC):
   device drops every non-IPv4 packet. pf blocks IPv6 instead, and applications fall back to IPv4.
 - nym-ipc tests compile with the `daemon` feature (strum `derive` in dev-dependencies).
 
-Still open from that review:
+Third round (2026-12-09), fixing what the second review left open and what a further review found:
 
-- A ppp(8) uplink on `tunN` is skipped as tunnel-like, so such a host looks offline.
-- State kills are per address pair, so an allowed state to the same host can be cut. States carry no user, so an
-  endpoint allowed only for root is kept for every user.
-- After a crash, a main ruleset the daemon loaded is kept, and pf stays enabled.
-- Mixnet IPv6: set `TUNSIFHEAD` on the mixnet fd and add or strip the 4-byte family header.
+- PPPoE through ppp(8): a default route on `tunN` is used as the uplink when there is no physical one, and counts as
+  physical, not as a competing VPN. The VPN's own routes are /1 halves, which netstat never lists as `default`.
+- pf state kills: states are read with `pfctl -s states -vv`. Where two hosts share an allowed state (the tunnel to the
+  gateway), the disallowed states between them are killed one by one with `pfctl -k id -k <id>/<creatorid>`; otherwise
+  all states between them at once. The entry gateway is allowed only on its own port, and DNS states to a LAN resolver
+  are killed, as the rules block new ones.
+- Crash recovery: what the firewall changes outside the anchor is kept in `/var/run/nym-vpnd.pf`. A restarted daemon
+  empties the main ruleset and disables pf again if the ruleset is still its own; a ruleset an admin loaded since is
+  left alone. `reset_policy` no longer fails when pf is already disabled.
+- Routing: a failed batch undoes only its own routes, and a routing socket error falls back to polling instead of
+  stopping the route manager. DNS reset carries on with the other records when resolvconf cannot be started.
+
+Known limits:
+
+- pf states carry no user, so an existing non-root connection to an endpoint the policy allows only for root (the
+  entry gateway port, the API) is kept. New ones are blocked by the rules.
+- Mixnet mode carries no IPv6 (see above). IPv6 DNS servers are still configured, and their queries are refused by pf,
+  so lookups fall back to IPv4 servers.
 
 ### Cross-checking without a VM
 

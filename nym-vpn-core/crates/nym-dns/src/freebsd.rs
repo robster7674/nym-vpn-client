@@ -100,17 +100,25 @@ impl super::DnsMonitorT for DnsMonitor {
         let mut result = Ok(());
 
         for record_name in self.record_names.drain() {
-            let output = Command::new(RESOLVCONF)
+            // A record that fails is skipped, the others are still removed.
+            let output = match Command::new(RESOLVCONF)
                 .args(["-d", &record_name, "-f"])
                 .stdin(Stdio::null())
                 .output()
                 .await
-                .map_err(Error::RunResolvconf)?;
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    tracing::error!("Failed to run resolvconf for '{record_name}': {error}");
+                    result = result.and(Err(Error::RunResolvconf(error)));
+                    continue;
+                }
+            };
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 tracing::error!("Failed to delete resolvconf record '{record_name}': {stderr}");
-                result = Err(Error::DeleteRecord { stderr });
+                result = result.and(Err(Error::DeleteRecord { stderr }));
             }
         }
 
