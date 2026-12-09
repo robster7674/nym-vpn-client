@@ -6,14 +6,35 @@
 #   build.sh <repo> <ref> <bin-dir> [plant]
 set -euo pipefail
 
-repo=$(realpath "$1") ref=$2 bin_dir=$3 plant=${4:-}
+repo=$(realpath "$1") ref=$2 bin_dir=$(realpath -m "$3") plant=${4:-}
 here=$(dirname "$(realpath "$0")")
+
+# Finished binaries are kept under what determines them (commit, plant patch, this script and so its build settings,
+# machine type) and reused: with fat LTO a build takes over half an hour whatever the target directory still holds.
+commit=$(git -C "$repo" rev-parse --verify -q "$ref^{commit}") || { echo "unknown ref $ref" >&2; exit 2; }
+patch=""
+if [[ -n "$plant" ]]; then
+  patch=$here/plants/$plant.patch
+  [[ -f "$patch" ]] || { echo "no plants/$plant.patch" >&2; exit 2; }
+fi
+settings=$({ cat "$(realpath "$0")" ${patch:+"$patch"}; echo "${RUSTFLAGS:-}"; } | sha256sum | cut -c1-12)
+cache=${NYM_PERF_BIN_CACHE:-$HOME/.cache/nym-perf-bin}
+entry=$cache/$commit-${plant:-clean}-$settings-$(uname -m)
+files=(nym-vpnd nym-vpnc COMMIT PLANT)
+if [[ -x "$entry/nym-vpnd" && -x "$entry/nym-vpnc" && -f "$entry/COMMIT" && -f "$entry/PLANT" ]]; then
+  echo "reusing the build of ${commit:0:12} ${plant:-clean}"
+  mkdir -p "$bin_dir"
+  (cd "$entry" && cp "${files[@]}" "$bin_dir/")
+  touch "$entry"  # entries are dropped by age since their last use
+  exit 0
+fi
+
 work=$(mktemp -d)
 trap 'git -C "$repo" worktree remove --force "$work/src" 2>/dev/null || true; rm -rf "$work"' EXIT
 
-git -C "$repo" worktree add --detach -q "$work/src" "$ref"
+git -C "$repo" worktree add --detach -q "$work/src" "$commit"
 if [[ -n "$plant" ]]; then
-  git -C "$work/src" apply --3way "$here/plants/$plant.patch" \
+  git -C "$work/src" apply --3way "$patch" \
     || { echo "plant $plant does not apply to $ref: refresh plants/$plant.patch" >&2; exit 2; }
 fi
 
@@ -51,5 +72,11 @@ cargo build --release --locked -p nym-vpnd -p nym-vpnc
 
 mkdir -p "$bin_dir"
 cp "$CARGO_TARGET_DIR/release/nym-vpnd" "$CARGO_TARGET_DIR/release/nym-vpnc" "$bin_dir/"
-git -C "$work/src" rev-parse HEAD > "$bin_dir/COMMIT"
+echo "$commit" > "$bin_dir/COMMIT"
 echo "$plant" > "$bin_dir/PLANT"
+
+# Into the cache by rename, so an interrupted copy never looks like an entry. Entries unused for 30 days go, and so
+# do interrupted copies. A full disk here costs the reuse, not the build.
+{ mkdir -p "$cache" && tmp=$(mktemp -d "$cache/.tmp.XXXXXX") && (cd "$bin_dir" && cp "${files[@]}" "$tmp/") \
+  && rm -rf "$entry" && mv "$tmp" "$entry"; } || echo "WARNING: could not keep the build in $cache" >&2
+find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} + || true

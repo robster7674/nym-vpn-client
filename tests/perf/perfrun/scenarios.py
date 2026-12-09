@@ -93,9 +93,10 @@ class Daemon:
             self.log.close()
             self.log = None
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """False if nym-vpnd had to be killed."""
         if self.proc is None or self.proc.poll() is not None:
-            return
+            return True
         self.vpnc("disconnect", "--wait", timeout=60, check=False)
         self.proc.terminate()
         try:
@@ -104,6 +105,8 @@ class Daemon:
             log.error("nym-vpnd did not stop within 30 s: killed")
             self.proc.kill()
             self.proc.wait()
+            return False
+        return True
 
     def restart(self) -> None:
         self.stop()
