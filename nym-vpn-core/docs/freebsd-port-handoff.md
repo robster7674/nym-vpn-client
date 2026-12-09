@@ -86,6 +86,28 @@ To run the same in QEMU: download `FreeBSD-15.1-RELEASE-amd64-ufs.qcow2.xz` from
 `qemu-system-x86_64 -nographic -cdrom payload.iso`. At the loader prompt, `set console=comconsole` before `boot`, or the
 kernel console goes to the emulated screen.
 
+### Second review (2026-12-09)
+
+Fixed, with unit tests, and run in the QEMU VM (routing 10, firewall 14, DNS 2, IPC 12 tests pass, also as a
+non-root user for IPC):
+
+- pf: a ruleset that is loaded while pf is disabled is no longer replaced and later emptied. Any non-empty main
+  ruleset without the `nym` anchor is refused.
+- Routing: an IPv6 link-local gateway is passed to route(8) with its zone (`fe80::1%em0`). A failed batch in
+  `add_routes` no longer leaves its earlier routes in the required set.
+- `set_ipv6_addr` checks the exit status of ifconfig. libwg closes the tun fd when `TUNSIFHEAD` fails.
+- Mixnet mode carries no IPv6 on FreeBSD for now: the tun crate opens the device without `TUNSIFHEAD`, so the
+  device drops every non-IPv4 packet. pf blocks IPv6 instead, and applications fall back to IPv4.
+- nym-ipc tests compile with the `daemon` feature (strum `derive` in dev-dependencies).
+
+Still open from that review:
+
+- A ppp(8) uplink on `tunN` is skipped as tunnel-like, so such a host looks offline.
+- State kills are per address pair, so an allowed state to the same host can be cut. States carry no user, so an
+  endpoint allowed only for root is kept for every user.
+- After a crash, a main ruleset the daemon loaded is kept, and pf stays enabled.
+- Mixnet IPv6: set `TUNSIFHEAD` on the mixnet fd and add or strip the 4-byte family header.
+
 ### Cross-checking without a VM
 
 `cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):
