@@ -215,12 +215,16 @@ impl RouteManagerImpl {
             let args = route_args("add", &prefix, route.mtu, gateway, interface.as_deref());
 
             if let Err(error) = run_route(&args).await {
-                // The route may already be there, for example if the daemon crashed earlier.
-                let change_args =
-                    route_args("change", &prefix, route.mtu, gateway, interface.as_deref());
-                if run_route(&change_args).await.is_err() {
+                // The same route may be left by a daemon that crashed, and is then taken over. A
+                // route that goes elsewhere belongs to someone else, such as another VPN: changing
+                // it here would also delete it on disconnect.
+                if !existing_route_is_identical(&prefix, gateway, interface.as_deref()).await {
                     return Err(error);
                 }
+                tracing::info!("Route {prefix} already exists, taking it over");
+                let change_args =
+                    route_args("change", &prefix, route.mtu, gateway, interface.as_deref());
+                run_route(&change_args).await?;
             }
 
             tracing::debug!("Added route {prefix}");
@@ -417,6 +421,75 @@ fn gateway_arg(gateway: IpAddr, interface: &str) -> String {
     }
 }
 
+/// Whether the route to exactly `prefix` goes through `gateway` and `interface`.
+async fn existing_route_is_identical(
+    prefix: &IpNetwork,
+    gateway: Option<IpAddr>,
+    interface: Option<&str>,
+) -> bool {
+    let mut args = vec![
+        "-n".to_owned(),
+        "get".to_owned(),
+        family_flag(prefix.is_ipv4()).to_owned(),
+    ];
+    push_destination(&mut args, prefix);
+    match Command::new(ROUTE_BINARY)
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+    {
+        Ok(output) if output.status.success() => route_get_matches(
+            &String::from_utf8_lossy(&output.stdout),
+            prefix,
+            gateway,
+            interface,
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `route -n get` output describes a route to exactly `prefix` through `gateway` and
+/// `interface`.
+///
+/// The output has lines such as `destination: 0.0.0.0`, `mask: 128.0.0.0`, `gateway: 10.0.0.1`
+/// and `interface: em0`. route(8) writes the unspecified address as `default`, a link-local
+/// gateway with its zone, and leaves out the mask of a host route.
+fn route_get_matches(
+    output: &str,
+    prefix: &IpNetwork,
+    gateway: Option<IpAddr>,
+    interface: Option<&str>,
+) -> bool {
+    let field = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
+    };
+    let address = |value: &str| -> Option<IpAddr> {
+        if value == "default" {
+            return Some(if prefix.is_ipv4() {
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            });
+        }
+        value.split('%').next()?.parse().ok()
+    };
+
+    let destination_matches = field("destination:").and_then(address) == Some(prefix.network());
+    let host_prefix = if prefix.is_ipv4() { 32 } else { 128 };
+    let mask_matches = match field("mask:") {
+        Some(mask) => address(mask) == Some(prefix.mask()),
+        None => prefix.prefix() == host_prefix,
+    };
+    let gateway_matches =
+        gateway.is_none_or(|gateway| field("gateway:").and_then(address) == Some(gateway));
+    let interface_matches =
+        interface.is_none_or(|interface| field("interface:") == Some(interface));
+    destination_matches && mask_matches && gateway_matches && interface_matches
+}
+
 fn delete_args(prefix: &IpNetwork) -> Vec<String> {
     let mut args = vec![
         "-n".to_owned(),
@@ -592,6 +665,8 @@ impl RouteSocket {
                 Ok(Ok(len)) if is_relevant_route_message(&buf[..len]) => return Ok(()),
                 Ok(Ok(_)) => (),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => (),
+                // The socket buffer overflowed and messages were lost, so something changed.
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::ENOBUFS) => return Ok(()),
                 Ok(Err(error)) => return Err(error),
                 Err(_would_block) => (),
             }
@@ -886,6 +961,53 @@ mod tests {
     }
 
     #[test]
+    fn compares_existing_routes() {
+        let half: IpNetwork = "0.0.0.0/1".parse().unwrap();
+        let output = "   route to: 0.0.0.0\ndestination: default\n       mask: 128.0.0.0\n\
+                      \x20   gateway: 10.0.2.2\n        fib: 0\n  interface: vtnet0\n\
+                      \x20     flags: <UP,GATEWAY,DONE,STATIC>\n";
+        let gateway = Some("10.0.2.2".parse().unwrap());
+        assert!(route_get_matches(output, &half, gateway, Some("vtnet0")));
+        assert!(route_get_matches(output, &half, None, Some("vtnet0")));
+        // Another gateway or interface: the route belongs to someone else.
+        assert!(!route_get_matches(
+            output,
+            &half,
+            Some("10.0.2.3".parse().unwrap()),
+            Some("vtnet0")
+        ));
+        assert!(!route_get_matches(output, &half, gateway, Some("tun0")));
+        // The default route itself, found because no /1 route exists.
+        let default = output.replace("128.0.0.0", "0.0.0.0");
+        assert!(!route_get_matches(&default, &half, gateway, Some("vtnet0")));
+
+        let host: IpNetwork = "203.0.113.5/32".parse().unwrap();
+        let host_output = "   route to: 203.0.113.5\ndestination: 203.0.113.5\n\
+                           \x20   gateway: 10.0.2.2\n  interface: vtnet0\n";
+        assert!(route_get_matches(
+            host_output,
+            &host,
+            gateway,
+            Some("vtnet0")
+        ));
+        // A network route that covers the host is not the host route.
+        let net_output = "   route to: 203.0.113.5\ndestination: 203.0.113.0\n\
+                          \x20      mask: 255.255.255.0\n    gateway: 10.0.2.2\n";
+        assert!(!route_get_matches(net_output, &host, gateway, None));
+
+        let v6: IpNetwork = "8000::/1".parse().unwrap();
+        let v6_output = "   route to: 8000::\ndestination: 8000::\n       mask: 8000::\n\
+                         \x20   gateway: fe80::1%vtnet0\n  interface: vtnet0\n";
+        assert!(route_get_matches(
+            v6_output,
+            &v6,
+            Some("fe80::1".parse().unwrap()),
+            Some("vtnet0")
+        ));
+        assert!(!route_get_matches("", &v6, None, None));
+    }
+
+    #[test]
     fn relevant_routing_messages() {
         let message = |kind: i32| [0u8, 0, 5, kind as u8];
         assert!(is_relevant_route_message(&message(libc::RTM_ADD)));
@@ -993,5 +1115,70 @@ mod tests {
         assert!(!route_get("203.0.113.5").contains("1400"));
 
         ifconfig(&["tun9", "destroy"]);
+    }
+
+    /// A route that already exists is taken over only if it is the same route, requires root.
+    #[tokio::test]
+    #[ignore = "changes the routing table of the machine, requires root"]
+    async fn takes_over_only_identical_routes() {
+        use crate::{Node, RouteManagerHandle};
+
+        let run = |program: &str, args: &[&str]| {
+            assert!(
+                std::process::Command::new(program)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{program} {args:?}"
+            );
+        };
+        run("/sbin/ifconfig", &["tun7", "create"]);
+        run(
+            "/sbin/ifconfig",
+            &["tun7", "inet", "10.7.7.1", "10.7.7.2", "up"],
+        );
+        let via_tunnel = || {
+            RequiredRoute::new(
+                "198.51.100.0/24".parse().unwrap(),
+                Node::new("10.7.7.2".parse().unwrap(), "tun7".to_owned()),
+            )
+        };
+        let manager = RouteManagerHandle::spawn().await.unwrap();
+
+        // Someone else's route to the same network.
+        run(
+            ROUTE_BINARY,
+            &["-n", "add", "-net", "198.51.100.0/24", "-interface", "lo0"],
+        );
+        let result = manager.add_routes(HashSet::from([via_tunnel()])).await;
+        let foreign = route_get("198.51.100.7");
+        run(ROUTE_BINARY, &["-n", "delete", "-net", "198.51.100.0/24"]);
+        assert!(result.is_err(), "{result:?}");
+        assert!(foreign.contains("interface: lo0"), "{foreign}");
+
+        // The same route, as a crashed daemon leaves it.
+        run(
+            ROUTE_BINARY,
+            &[
+                "-n",
+                "add",
+                "-net",
+                "198.51.100.0/24",
+                "10.7.7.2",
+                "-ifp",
+                "tun7",
+            ],
+        );
+        manager
+            .add_routes(HashSet::from([via_tunnel()]))
+            .await
+            .unwrap();
+        manager.clear_routes().unwrap();
+        manager.stop().await;
+        let cleared = route_get("198.51.100.7");
+        assert!(!cleared.contains("interface: tun7"), "{cleared}");
+
+        run("/sbin/ifconfig", &["tun7", "destroy"]);
     }
 }
