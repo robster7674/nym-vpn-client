@@ -333,6 +333,20 @@ mod tests {
         assert!(next.is_none());
     }
 
+    #[test]
+    fn looks_up_the_group_by_name() {
+        let root_group = Group::from_gid(Gid::from_raw(0)).unwrap().unwrap();
+        let material =
+            AuthenticationMaterial::new(false, &root_group.name, CancellationToken::new());
+        assert_eq!(material.nym_vpn_gid, Some(Gid::from_raw(0)));
+        assert!(!material.disable_client_verification);
+
+        let material =
+            AuthenticationMaterial::new(true, "no-such-group-9", CancellationToken::new());
+        assert_eq!(material.nym_vpn_gid, None);
+        assert!(material.disable_client_verification);
+    }
+
     #[tokio::test]
     async fn the_server_ends_with_its_listener() {
         let (tx, _shutdown, stream) = layer();

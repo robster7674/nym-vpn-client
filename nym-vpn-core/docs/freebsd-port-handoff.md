@@ -151,6 +151,46 @@ Coverage tests were added where the FreeBSD files were below 90%:
 - Offline monitor: following a removed and restored default route.
 - Routing: refresh, failed batches, and the takeover of existing routes.
 
+Results in the QEMU VM (FreeBSD 15.1), with root-only tests included:
+
+| Suite | Passed |
+| --- | --- |
+| routing | 15 |
+| firewall | 22 |
+| DNS | 6 |
+| IPC | 21 |
+| offline monitor | 2 |
+| nym-vpnd | 1 |
+| nym-vpn-lib | 129 (the re-enabled config test included) |
+| IPC, as a normal user | 20 |
+| DNS, as a normal user | 4 |
+
+Every suite leaves pf disabled with no rules, the default route in place, and no tun device behind. The installed
+daemon answered `nym-vpnc status` while three clients connected and sent nothing, and it stopped in 4 s with those
+clients still connected. The previous daemon binary, still running from an earlier boot, blocked in the same check,
+which reproduced the IPC bug. After `kill -9`, the restarted daemon removed the stale anchor rules and the resolvconf
+record.
+
+Coverage of production lines in the FreeBSD files rose from 84.5% to 89.7% (958 of 1,068; the IPC accept loop is now
+counted too):
+
+| File | Coverage |
+| --- | --- |
+| tun_ipv6 | 100% |
+| DNS | 100% |
+| routing | 91.5% |
+| firewall | 89.5% |
+| IPC authentication | 89.1% |
+| offline monitor | 78.4% |
+| IPC accept loop | 71.7% |
+
+A test for `AuthenticationMaterial::new`, added after that run, covers about 13 more lines of the accept loop. What
+remains is mostly pfctl and route(8) failure paths, and error branches that a running system cannot reach: a user name
+with a NUL byte, or `getgrouplist` failing.
+
+Two traps in the VM runs: the host disk filled up during a run, which made the VM's disk writes fail and a run hang;
+and the VM's own root filesystem filled with payload copies from earlier runs. Clean both between runs.
+
 ### Cross-checking without a VM
 
 `cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):
