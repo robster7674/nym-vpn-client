@@ -49,6 +49,15 @@ class OffCpuTest(unittest.TestCase):
     def test_lines_as_they_stream(self):
         self.assertEqual(fold_offcpu(iter(SCRIPT.splitlines(keepends=True)), pid=100), fold_offcpu(SCRIPT, pid=100))
 
+    def test_long_frame_names_are_shortened(self):
+        generic = "tokio::park<a::B<" + "x" * 5000 + ">>"
+        script = (
+            "nym-vpnd 1/1 [000] 10.000000: sched:sched_switch: nym-vpnd:1 [120] S ==> swapper:0 [120]\n"
+            f"\tffff0001 {generic}\n\n"
+            "swapper 0/0 [000] 10.250000: sched:sched_switch: swapper:0 [120] R ==> nym-vpnd:1 [120]\n"
+        )
+        self.assertEqual(fold_offcpu(script, 1), {"nym-vpnd;tokio::park<a::B<…>>;[wait:S]": 250000})
+
     def test_format(self):
         self.assertEqual(format_folded({"a;b": 3, "c": 0}), "a;b 3\n")
 

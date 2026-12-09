@@ -68,6 +68,16 @@ class ToolsTest(unittest.TestCase):
         self.assertIn("-F comm,pid", (self.tmp / "script-args").read_text())
         self.assertNotIn("--header", (self.tmp / "script-args").read_text())
 
+    def test_script_text_has_its_long_names_shortened(self):
+        generic = "tokio::spawn<hyper::H2Stream<" + "x" * 5000 + ">>"
+        self.tool("perf", f"#!/bin/sh\nprintf '# header\\n\\tffff {generic}+0x10 (inlined)\\n'\n")
+        out = capture.perf_script(self.tmp / "oncpu.data", self.tmp / "oncpu.perf-script.txt")
+        self.assertEqual(out.read_text(), "# header\n\tffff tokio::spawn<hyper::H2Stream<…>>+0x10 (inlined)\n")
+
+    def test_failed_script_is_raised(self):
+        with mock.patch.dict("os.environ", {"PERF_FAILS": "1"}), self.assertRaises(capture.subprocess.CalledProcessError):
+            capture.perf_script(self.tmp / "oncpu.data", self.tmp / "oncpu.perf-script.txt")
+
     def test_script_lines_stream_and_a_failure_is_raised(self):
         lines = list(capture.perf_script_lines(self.tmp / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS))
         self.assertEqual(len(lines), 3)

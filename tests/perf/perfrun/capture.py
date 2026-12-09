@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from collections.abc import Iterator
 from pathlib import Path
 
+from .symbols import shorten
+
 log = logging.getLogger(__name__)
 
 OFFCPU_SCRIPT_FIELDS = "comm,pid,tid,cpu,time,event,trace,ip,sym"
@@ -82,8 +84,11 @@ def perf_script(data: Path, out: Path, fields: str | None = None) -> Path:
     """`perf script --header` text, the form DumpTriage's perf_script_text takes; with `fields`, those fields and no header."""
     argv = ["perf", "script", "-i", str(data)]
     argv += ["-F", fields] if fields else ["--header"]
-    with out.open("w") as f:
-        subprocess.run(argv, check=True, stdout=f, stderr=subprocess.DEVNULL)
+    with out.open("w") as f, subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace") as proc:
+        for line in proc.stdout:  # streamed: unshortened, a recording of nym-vpnd is hundreds of KB per sample
+            f.write(shorten(line.rstrip("\n")) + "\n")
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, argv)
     return out
 
 

@@ -7,6 +7,8 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 
+from .symbols import shorten
+
 _HEADER = re.compile(r"^(?P<comm>\S.*?)\s+(?P<pid>-?\d+)/(?P<tid>\d+)\s+\[\d+\]\s+(?P<time>\d+\.\d+):\s+sched:sched_switch:\s+(?P<trace>.*)$")
 # The tracepoint's fields come out in one of two forms, depending on perf's libtraceevent:
 #   prev_comm=a prev_pid=1 prev_prio=120 prev_state=S ==> next_comm=b next_pid=2 next_prio=120
@@ -28,7 +30,7 @@ def _frames(lines):
     for line in lines:
         m = _FRAME.match(line)
         if m:
-            yield m.group("sym").replace(";", ":")
+            yield shorten(m.group("sym")).replace(";", ":")
 
 
 def _blocks(lines: Iterable[str]) -> Iterator[list[str]]:
