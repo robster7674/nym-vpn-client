@@ -9,17 +9,23 @@
 //!
 //! If the main ruleset already contains `anchor "nym"`, for example because the host administrator
 //! added it as the first filter rule to `/etc/pf.conf`, it is left alone and only the anchor is
-//! changed. Otherwise this module replaces the main ruleset with one that only evaluates the
-//! anchor, and restores it from `/etc/pf.conf` when the policy is reset. Custom rules are then
-//! suspended while a policy is active.
+//! changed. If pf is disabled or has no rules at all, this module loads a main ruleset that only
+//! evaluates the anchor, and removes it again when the policy is reset. A main ruleset with rules
+//! of its own that does not reference the anchor is never replaced: applying a policy fails
+//! instead, because replacing it would drop the host's own filter and NAT rules, which on a router
+//! such as OPNsense cuts off the whole network.
+//!
+//! After a policy change, only the connection states that the new policy would not allow are
+//! killed, so that connections it still allows, such as the tunnel and LAN traffic when LAN access
+//! is allowed, are not interrupted.
 //!
 //! Not supported yet: split tunnelling.
 
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     io,
-    net::Ipv4Addr,
-    path::Path,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     process::{Command, Stdio},
 };
 
@@ -34,13 +40,18 @@ use super::{
 const ANCHOR_NAME: &str = "nym";
 const PFCTL: &str = "/sbin/pfctl";
 const KLDLOAD: &str = "/sbin/kldload";
-const PF_CONF: &str = "/etc/pf.conf";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Failed to run pfctl(8).
     #[error("failed to run pfctl")]
     Spawn(#[source] io::Error),
+    /// The main ruleset has rules of its own but does not evaluate the anchor.
+    #[error(
+        "the pf ruleset does not reference the \"{ANCHOR_NAME}\" anchor; add `anchor \"{ANCHOR_NAME}\"` \
+         as the first filter rule of the ruleset, for example in /etc/pf.conf"
+    )]
+    AnchorNotReferenced,
     /// pfctl(8) exited with an error.
     #[error("pfctl failed: {0}")]
     Pfctl(String),
@@ -68,6 +79,21 @@ impl Firewall {
             .stderr(Stdio::null())
             .status();
 
+        // A daemon that crashed or was killed leaves its last policy in the anchor, which blocks
+        // the host until something removes it. A new daemon starts from no policy.
+        match pfctl(&["-a", ANCHOR_NAME, "-s", "rules"]) {
+            Ok(rules) if !rules.trim().is_empty() => {
+                tracing::warn!("Removing rules left in the pf \"{ANCHOR_NAME}\" anchor");
+                if let Err(error) = pfctl(&["-a", ANCHOR_NAME, "-F", "all"]) {
+                    tracing::error!("Failed to flush the pf \"{ANCHOR_NAME}\" anchor: {error}");
+                }
+            }
+            Ok(_) => (),
+            Err(error) => {
+                tracing::debug!("Could not read the pf \"{ANCHOR_NAME}\" anchor: {error}")
+            }
+        }
+
         Ok(Firewall {
             pf_was_enabled: None,
             replaced_main_ruleset: false,
@@ -80,10 +106,12 @@ impl Firewall {
         }
 
         if !self.replaced_main_ruleset && !main_ruleset_references_anchor()? {
-            tracing::warn!(
-                "The pf ruleset does not reference the \"{ANCHOR_NAME}\" anchor. Replacing it while \
-                 the policy is active. Add `anchor \"{ANCHOR_NAME}\"` as the first filter rule to \
-                 {PF_CONF} to keep your own rules."
+            let pf_enabled = self.pf_was_enabled == Some(true);
+            if pf_enabled && !main_ruleset_is_empty()? {
+                return Err(Error::AnchorNotReferenced);
+            }
+            tracing::info!(
+                "pf has no ruleset of its own, loading one that evaluates the \"{ANCHOR_NAME}\" anchor"
             );
             pfctl_load(&[], &main_ruleset())?;
             self.replaced_main_ruleset = true;
@@ -92,7 +120,7 @@ impl Firewall {
         enable()?;
 
         // States that were approved by an earlier policy would otherwise stay valid.
-        pfctl(&["-F", "states"])?;
+        kill_disallowed_states(&policy);
         Ok(())
     }
 
@@ -105,30 +133,127 @@ impl Firewall {
 
     fn restore_state(&mut self) -> Result<()> {
         let replaced_main_ruleset = std::mem::take(&mut self.replaced_main_ruleset);
-        if !replaced_main_ruleset {
-            // The main ruleset is the host's own, so only pf itself is put back.
-            return match self.pf_was_enabled.take() {
-                Some(false) => pfctl(&["-d"]).map(|_| ()),
-                _ => Ok(()),
-            };
-        }
+        let pf_was_enabled = self.pf_was_enabled.take();
 
-        match self.pf_was_enabled.take() {
-            Some(true) => {
-                if Path::new(PF_CONF).exists() {
-                    pfctl(&["-f", PF_CONF])?;
-                } else {
-                    pfctl_load(&[], "")?;
-                }
-                Ok(())
+        if replaced_main_ruleset {
+            // The main ruleset was empty or inactive before, so it is emptied again.
+            pfctl_load(&[], "")?;
+        }
+        if pf_was_enabled == Some(false) {
+            pfctl(&["-d"])?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether the main ruleset has no filter, NAT or redirection rules.
+fn main_ruleset_is_empty() -> Result<bool> {
+    Ok(pfctl(&["-s", "rules"])?.trim().is_empty() && pfctl(&["-s", "nat"])?.trim().is_empty())
+}
+
+/// Kills the connection states that `policy` would not allow if they were new.
+///
+/// pf keeps a state that a `pass` rule approved even after the rule is gone, so without this a
+/// connection opened before the kill switch keeps going around the tunnel. Killing every state
+/// would also cut connections that the policy allows, such as LAN traffic and the tunnel itself.
+fn kill_disallowed_states(policy: &FirewallPolicy) {
+    let states = match pfctl(&["-s", "states"]) {
+        Ok(states) => states,
+        Err(error) => {
+            tracing::error!("Failed to list pf states: {error}");
+            return;
+        }
+    };
+
+    let to_kill: BTreeSet<(IpAddr, IpAddr)> = states
+        .lines()
+        .filter_map(parse_state)
+        .filter(|(local, remote)| !state_is_allowed(policy, *local, *remote))
+        .map(|(local, remote)| (local.ip(), remote.ip()))
+        .collect();
+
+    for (local, remote) in to_kill {
+        let (local, remote) = (local.to_string(), remote.to_string());
+        // Both directions: connections this host opened and connections it accepted.
+        for args in [
+            ["-k", local.as_str(), "-k", remote.as_str()],
+            ["-k", remote.as_str(), "-k", local.as_str()],
+        ] {
+            if let Err(error) = pfctl(&args) {
+                tracing::warn!("Failed to kill pf states: {error}");
             }
-            Some(false) => {
-                pfctl_load(&[], "")?;
-                pfctl(&["-d"]).map(|_| ())
-            }
-            None => Ok(()),
         }
     }
+}
+
+/// Parses one line of `pfctl -s states` into the local and remote address of the state.
+///
+/// The line has the form `all tcp 10.0.0.2:22 <- 192.0.2.9:50000 ESTABLISHED:ESTABLISHED`. The
+/// address left of the arrow is always this host's side. A translated address follows an address
+/// in parentheses, and IPv6 ports are written as `2001:db8::1[443]`.
+fn parse_state(line: &str) -> Option<(SocketAddr, SocketAddr)> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let arrow = fields
+        .iter()
+        .position(|field| *field == "->" || *field == "<-")?;
+    let local = fields.get(2)?;
+    let remote = fields.get(arrow + 1)?;
+    Some((parse_state_address(local)?, parse_state_address(remote)?))
+}
+
+fn parse_state_address(field: &str) -> Option<SocketAddr> {
+    if let Some((ip, port)) = field.strip_suffix(']').and_then(|f| f.split_once('[')) {
+        return Some(SocketAddr::new(ip.parse().ok()?, port.parse().ok()?));
+    }
+    let (ip, port) = field.rsplit_once(':')?;
+    Some(SocketAddr::new(ip.parse().ok()?, port.parse().ok()?))
+}
+
+/// Whether a connection between `local` and `remote` is allowed by `policy`. Mirrors what the
+/// rules from [`generate_rules`] let through, without the user and protocol details.
+fn state_is_allowed(policy: &FirewallPolicy, local: SocketAddr, remote: SocketAddr) -> bool {
+    if local.ip().is_loopback() || remote.ip().is_loopback() {
+        return true;
+    }
+
+    let tunnel_ips: Vec<IpAddr> = match policy.tunnel() {
+        Some(TunnelInterface::One(exit)) => exit.ips.clone(),
+        Some(TunnelInterface::Two { entry, exit }) => {
+            entry.ips.iter().chain(&exit.ips).copied().collect()
+        }
+        None => Vec::new(),
+    };
+    if tunnel_ips.contains(&local.ip()) {
+        return true;
+    }
+
+    // The tunnel to the entry gateway itself.
+    if policy
+        .peer_endpoints()
+        .iter()
+        .any(|peer| peer.endpoint.address.ip() == remote.ip())
+    {
+        return true;
+    }
+    if policy
+        .allowed_endpoints()
+        .iter()
+        .any(|allowed| allowed.endpoint.address == remote)
+    {
+        return true;
+    }
+    if policy
+        .dns_config()
+        .is_some_and(|dns| dns.non_tunnel_dns().iter().any(|ep| ep.address == remote))
+    {
+        return true;
+    }
+
+    policy.allow_lan()
+        && ALLOWED_LAN_NETS
+            .iter()
+            .chain(ALLOWED_LAN_MULTICAST_NETS.iter())
+            .any(|net| net.contains(remote.ip()))
 }
 
 /// The main ruleset that evaluates the anchor.
@@ -139,9 +264,10 @@ fn main_ruleset() -> String {
 /// Whether the main ruleset evaluates the anchor.
 fn main_ruleset_references_anchor() -> Result<bool> {
     let rules = pfctl(&["-s", "rules"])?;
-    Ok(rules
-        .lines()
-        .any(|line| line.trim_start().starts_with(&format!("anchor \"{ANCHOR_NAME}\""))))
+    Ok(rules.lines().any(|line| {
+        line.trim_start()
+            .starts_with(&format!("anchor \"{ANCHOR_NAME}\""))
+    }))
 }
 
 fn is_enabled() -> Result<bool> {
@@ -235,6 +361,9 @@ fn to_endpoint(endpoint: &Endpoint) -> String {
 fn generate_rules(policy: &FirewallPolicy) -> String {
     let mut rules = String::new();
 
+    // The local DNS resolver listens on a loopback alias. The main ruleset may not skip lo0, so
+    // loopback traffic has to pass before the DNS block below.
+    rules.push_str("pass quick on lo0 all\n");
     allow_dhcp_client(&mut rules);
     allow_ndp(&mut rules);
 
@@ -527,6 +656,91 @@ mod tests {
     }
 
     #[test]
+    fn parses_pf_states() {
+        let parse = |line| parse_state(line).map(|(l, r)| (l.to_string(), r.to_string()));
+        assert_eq!(
+            parse("all tcp 10.164.0.5:22 <- 192.0.2.9:53122       ESTABLISHED:ESTABLISHED"),
+            Some(("10.164.0.5:22".into(), "192.0.2.9:53122".into()))
+        );
+        assert_eq!(
+            parse("all udp 10.164.0.5:41000 -> 203.0.113.7:51820       MULTIPLE:MULTIPLE"),
+            Some(("10.164.0.5:41000".into(), "203.0.113.7:51820".into()))
+        );
+        assert_eq!(
+            parse(
+                "all tcp 198.51.100.1:5555 (192.168.1.10:4444) -> 192.0.2.80:80       SYN_SENT:CLOSED"
+            ),
+            Some(("198.51.100.1:5555".into(), "192.0.2.80:80".into()))
+        );
+        assert_eq!(
+            parse("all tcp 2001:db8::2[50000] -> 2001:db8::80[443]       ESTABLISHED:ESTABLISHED"),
+            Some(("[2001:db8::2]:50000".into(), "[2001:db8::80]:443".into()))
+        );
+        assert_eq!(parse("No ALTQ support in kernel"), None);
+    }
+
+    #[test]
+    fn keeps_only_states_the_policy_allows() {
+        let policy = FirewallPolicy::Connected {
+            peer_endpoints: vec![peer()],
+            tunnel: tunnel(),
+            allow_lan: true,
+            dns_config: AllowedDns::new(vec![], vec![]),
+        };
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let physical = "10.164.0.5:40000";
+
+        // In the tunnel, to the entry gateway, to the LAN, and on loopback.
+        assert!(state_is_allowed(
+            &policy,
+            addr("10.0.0.2:40000"),
+            addr("192.0.2.80:443")
+        ));
+        assert!(state_is_allowed(
+            &policy,
+            addr(physical),
+            addr("203.0.113.7:51820")
+        ));
+        assert!(state_is_allowed(
+            &policy,
+            addr(physical),
+            addr("192.168.1.20:22")
+        ));
+        assert!(state_is_allowed(
+            &policy,
+            addr("127.0.0.1:53"),
+            addr("127.0.0.1:40000")
+        ));
+        // Anything else around the tunnel.
+        assert!(!state_is_allowed(
+            &policy,
+            addr(physical),
+            addr("192.0.2.80:443")
+        ));
+
+        let blocked = FirewallPolicy::Blocked {
+            allow_lan: false,
+            allowed_endpoints: vec![],
+        };
+        assert!(!state_is_allowed(
+            &blocked,
+            addr(physical),
+            addr("192.168.1.20:22")
+        ));
+    }
+
+    #[test]
+    fn loopback_passes_before_dns_is_blocked() {
+        let rules = generate_rules(&FirewallPolicy::Blocked {
+            allow_lan: true,
+            allowed_endpoints: vec![],
+        });
+        let loopback = rules.find("pass quick on lo0 all").unwrap();
+        let block_dns = rules.find("to port 53").unwrap();
+        assert!(loopback < block_dns, "{rules}");
+    }
+
+    #[test]
     fn blocked_policy_drops_everything_else() {
         let rules = generate_rules(&FirewallPolicy::Blocked {
             allow_lan: false,
@@ -650,7 +864,9 @@ mod tests {
     #[test]
     #[ignore = "changes the pf configuration of the machine, requires root"]
     fn applies_and_resets_policy() {
-        let _lock = PF_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = PF_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let was_enabled = is_enabled().unwrap();
         let mut firewall = ResetOnDrop(Firewall::new().unwrap());
 
@@ -682,15 +898,54 @@ mod tests {
         );
     }
 
+    /// A main ruleset with rules of its own that does not reference the anchor is not replaced.
+    #[test]
+    #[ignore = "changes the pf configuration of the machine, requires root"]
+    fn refuses_to_replace_a_ruleset_without_the_anchor() {
+        let _lock = PF_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_enabled = is_enabled().unwrap();
+
+        let marker = "block drop in quick proto tcp to port 9";
+        pfctl_load(&[], &format!("set skip on lo0\n{marker}\n")).unwrap();
+        enable().unwrap();
+        let mut firewall = ResetOnDrop(Firewall::new().unwrap());
+
+        let result = firewall.0.apply_policy(FirewallPolicy::Blocked {
+            allow_lan: false,
+            allowed_endpoints: vec![peer()],
+        });
+        assert!(
+            matches!(result, Err(Error::AnchorNotReferenced)),
+            "{result:?}"
+        );
+        let after = pfctl(&["-s", "rules"]).unwrap();
+        assert!(after.contains("port = discard"), "{after}");
+
+        // Put the machine back as it was.
+        drop(firewall);
+        pfctl_load(&[], "").unwrap();
+        if !was_enabled {
+            let _ = pfctl(&["-d"]);
+        }
+    }
+
     /// A main ruleset that already references the anchor is kept as it is.
     #[test]
     #[ignore = "changes the pf configuration of the machine, requires root"]
     fn keeps_a_main_ruleset_that_references_the_anchor() {
-        let _lock = PF_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = PF_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let was_enabled = is_enabled().unwrap();
 
         let marker = "block drop in quick proto tcp to port 9";
-        pfctl_load(&[], &format!("set skip on lo0\nanchor \"{ANCHOR_NAME}\"\n{marker}\n")).unwrap();
+        pfctl_load(
+            &[],
+            &format!("set skip on lo0\nanchor \"{ANCHOR_NAME}\"\n{marker}\n"),
+        )
+        .unwrap();
         let mut firewall = ResetOnDrop(Firewall::new().unwrap());
 
         firewall
