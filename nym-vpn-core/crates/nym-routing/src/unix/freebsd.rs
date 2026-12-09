@@ -180,13 +180,21 @@ impl RouteManagerImpl {
     }
 
     async fn add_routes(&mut self, routes: HashSet<RequiredRoute>) -> Result<(), Error> {
+        let mut added = Vec::new();
         for route in routes {
             if let Err(error) = self.install(&route).await {
+                // `remove_installed` takes every route out of the table, so none of this batch
+                // may be reinstalled later by `reapply_routes`.
                 self.required.remove(&route);
+                for route in &added {
+                    self.required.remove(route);
+                }
                 self.remove_installed().await;
                 return Err(error);
             }
-            self.required.insert(route);
+            if self.required.insert(route.clone()) {
+                added.push(route);
+            }
         }
         Ok(())
     }
@@ -363,7 +371,11 @@ fn route_args(
 
     match (gateway, interface) {
         (Some(gateway), Some(interface)) => {
-            args.extend([gateway.to_string(), "-ifp".to_owned(), interface.to_owned()]);
+            args.extend([
+                gateway_arg(gateway, interface),
+                "-ifp".to_owned(),
+                interface.to_owned(),
+            ]);
         }
         (Some(gateway), None) => args.push(gateway.to_string()),
         (None, Some(interface)) => args.extend(["-interface".to_owned(), interface.to_owned()]),
@@ -374,6 +386,14 @@ fn route_args(
         args.extend(["-mtu".to_owned(), mtu.to_string()]);
     }
     args
+}
+
+/// An IPv6 link-local gateway is only unique with its zone, as in `fe80::1%em0`.
+fn gateway_arg(gateway: IpAddr, interface: &str) -> String {
+    match gateway {
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => format!("{v6}%{interface}"),
+        _ => gateway.to_string(),
+    }
 }
 
 fn delete_args(prefix: &IpNetwork) -> Vec<String> {
@@ -655,6 +675,145 @@ mod tests {
         let mut args = Vec::new();
         push_destination(&mut args, &"2001:db8::/32".parse().unwrap());
         assert_eq!(args, ["-net", "2001:db8::/32"]);
+    }
+
+    #[test]
+    fn route_arguments() {
+        let net = |s: &str| s.parse::<IpNetwork>().unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            route_args(
+                "add",
+                &net("0.0.0.0/1"),
+                None,
+                Some(ip("10.0.0.1")),
+                Some("tun0")
+            ),
+            [
+                "-n",
+                "add",
+                "-inet",
+                "-net",
+                "0.0.0.0/1",
+                "10.0.0.1",
+                "-ifp",
+                "tun0"
+            ]
+        );
+        assert_eq!(
+            route_args(
+                "add",
+                &net("203.0.113.5/32"),
+                Some(1400),
+                Some(ip("10.164.0.1")),
+                None
+            ),
+            [
+                "-n",
+                "add",
+                "-inet",
+                "-host",
+                "203.0.113.5",
+                "10.164.0.1",
+                "-mtu",
+                "1400"
+            ]
+        );
+        assert_eq!(
+            route_args("change", &net("::/1"), None, None, Some("tun0")),
+            [
+                "-n",
+                "change",
+                "-inet6",
+                "-net",
+                "::/1",
+                "-interface",
+                "tun0"
+            ]
+        );
+        assert_eq!(
+            route_args("add", &net("10.0.0.0/8"), None, None, None),
+            ["-n", "add", "-inet", "-net", "10.0.0.0/8"]
+        );
+        // A link-local gateway needs its zone, a global one does not.
+        assert_eq!(
+            route_args(
+                "add",
+                &net("2001:db8::1/128"),
+                None,
+                Some(ip("fe80::1")),
+                Some("em0")
+            ),
+            [
+                "-n",
+                "add",
+                "-inet6",
+                "-host",
+                "2001:db8::1",
+                "fe80::1%em0",
+                "-ifp",
+                "em0"
+            ]
+        );
+        assert_eq!(
+            route_args(
+                "add",
+                &net("2001:db8::1/128"),
+                None,
+                Some(ip("2001:db8::fe")),
+                Some("em0")
+            ),
+            [
+                "-n",
+                "add",
+                "-inet6",
+                "-host",
+                "2001:db8::1",
+                "2001:db8::fe",
+                "-ifp",
+                "em0"
+            ]
+        );
+        assert_eq!(
+            delete_args(&net("128.0.0.0/1")),
+            ["-n", "delete", "-inet", "-net", "128.0.0.0/1"]
+        );
+        assert_eq!(
+            delete_args(&net("2001:db8::1/128")),
+            ["-n", "delete", "-inet6", "-host", "2001:db8::1"]
+        );
+    }
+
+    #[test]
+    fn relevant_routing_messages() {
+        let message = |kind: i32| [0u8, 0, 5, kind as u8];
+        assert!(is_relevant_route_message(&message(libc::RTM_ADD)));
+        assert!(is_relevant_route_message(&message(libc::RTM_DELETE)));
+        assert!(is_relevant_route_message(&message(libc::RTM_IFANNOUNCE)));
+        assert!(!is_relevant_route_message(&message(libc::RTM_GET)));
+        assert!(!is_relevant_route_message(&message(libc::RTM_MISS)));
+        assert!(!is_relevant_route_message(&[0, 0, 5]));
+        assert!(!is_relevant_route_message(&[]));
+    }
+
+    #[test]
+    fn parses_both_families_and_ignores_rows_before_a_header() {
+        let output = "default            192.0.2.254        UGS             em9\n\
+            Routing tables\n\nInternet:\n\
+            Destination        Gateway            Flags         Netif Expire\n\
+            default            192.168.1.1        UGS             em0\n\
+            127.0.0.1          link#2             UH              lo0\n\n\
+            Internet6:\n\
+            Destination                       Gateway                       Flags         Netif Expire\n\
+            default                           fe80::1%em0                   UG              em0\n";
+        assert_eq!(
+            parse_netstat_default_routes(output),
+            [
+                ("em0".to_owned(), Some("192.168.1.1".parse().unwrap())),
+                ("em0".to_owned(), Some("fe80::1".parse().unwrap())),
+            ]
+        );
+        assert!(parse_netstat_default_routes("").is_empty());
     }
 
     fn route_get(destination: &str) -> String {
