@@ -4,21 +4,41 @@
 //! FreeBSD route manager.
 //!
 //! Routes are installed and removed by running route(8), and the system default routes are read
-//! from `route -n get`. Changes to the default routes are detected by polling. A native `PF_ROUTE`
-//! implementation can replace this later without changing the public API.
+//! from `netstat -rn`. A `PF_ROUTE` socket tells the manager when the routing table changes, so the
+//! default routes are only read again after a change.
+//!
+//! A default route through the tunnel is installed as two halves (`0.0.0.0/1` and `128.0.0.0/1`,
+//! `::/1` and `8000::/1`). They are more specific than the system default route, so that route is
+//! never replaced or deleted, and the routes through a tun device go away with the device if the
+//! daemon dies.
 
-use std::{collections::HashSet, ffi::CString, net::IpAddr, process::Stdio, time::Duration};
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    process::Stdio,
+    time::Duration,
+};
 
 use ipnetwork::IpNetwork;
-use tokio::{process::Command, sync::mpsc};
+use tokio::{io::unix::AsyncFd, process::Command, sync::mpsc, time::Instant};
 
 use super::{DefaultRouteEvent, RouteManagerCommand};
 use crate::{AddressFamily, DefaultRouteInterfaces, NetNode, RequiredRoute};
 
 const ROUTE_BINARY: &str = "/sbin/route";
+const NETSTAT_BINARY: &str = "/usr/bin/netstat";
 
-/// How often the system default routes are compared against the last observed ones.
-const DEFAULT_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long to wait for the routing table to settle after a change before reading it.
+const ROUTE_CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// How often the default routes are read even if the routing socket reports no change.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the default routes are read if the routing socket could not be opened.
+const POLL_INTERVAL_WITHOUT_ROUTING_SOCKET: Duration = Duration::from_secs(2);
 
 /// Interface name prefixes that are treated as tunnels rather than physical interfaces.
 const TUNNEL_INTERFACE_PREFIXES: &[&str] = &["tun", "tap", "wg", "ipsec", "gif", "gre", "ovpn"];
@@ -78,8 +98,21 @@ impl RouteManagerImpl {
     }
 
     pub(crate) async fn run(mut self, mut manage_rx: mpsc::UnboundedReceiver<RouteManagerCommand>) {
-        let mut poll = tokio::time::interval(DEFAULT_ROUTE_POLL_INTERVAL);
+        let route_socket = RouteSocket::open()
+            .inspect_err(|error| {
+                tracing::warn!("Failed to open a routing socket, polling the routing table: {error}")
+            })
+            .ok();
+        let poll_interval = if route_socket.is_some() {
+            FALLBACK_POLL_INTERVAL
+        } else {
+            POLL_INTERVAL_WITHOUT_ROUTING_SOCKET
+        };
+        let mut poll = tokio::time::interval(poll_interval);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // Set when the routing socket reported a change that has not been looked at yet.
+        let mut pending_change: Option<Instant> = None;
 
         loop {
             tokio::select! {
@@ -88,6 +121,17 @@ impl RouteManagerImpl {
                     if self.handle_command(command).await {
                         break;
                     }
+                }
+                result = next_route_change(route_socket.as_ref()) => {
+                    if let Err(error) = result {
+                        tracing::error!("Failed to read from the routing socket: {error}");
+                        break;
+                    }
+                    pending_change.get_or_insert_with(|| Instant::now() + ROUTE_CHANGE_DEBOUNCE);
+                }
+                _ = sleep_until(pending_change) => {
+                    pending_change = None;
+                    self.poll_default_routes().await;
                 }
                 _ = poll.tick() => {
                     self.poll_default_routes().await;
@@ -146,22 +190,26 @@ impl RouteManagerImpl {
     }
 
     /// Install a single route and record it so that it is removed again later.
+    ///
+    /// A default route is installed as its two halves. See the module documentation.
     async fn install(&mut self, route: &RequiredRoute) -> Result<(), Error> {
         let (gateway, interface) = self.resolve_node(route)?;
-        let args = route_args("add", route, gateway, interface.as_deref());
 
-        if let Err(error) = run_route(&args).await {
-            // The route may already be there, for example if the daemon crashed earlier.
-            let change_args = route_args("change", route, gateway, interface.as_deref());
-            if run_route(&change_args).await.is_err() {
-                return Err(error);
+        for prefix in split_default_route(route.prefix) {
+            let args = route_args("add", &prefix, route.mtu, gateway, interface.as_deref());
+
+            if let Err(error) = run_route(&args).await {
+                // The route may already be there, for example if the daemon crashed earlier.
+                let change_args =
+                    route_args("change", &prefix, route.mtu, gateway, interface.as_deref());
+                if run_route(&change_args).await.is_err() {
+                    return Err(error);
+                }
             }
-        }
 
-        tracing::debug!("Added route {}", route.prefix);
-        self.installed.push(InstalledRoute {
-            prefix: route.prefix,
-        });
+            tracing::debug!("Added route {prefix}");
+            self.installed.push(InstalledRoute { prefix });
+        }
         Ok(())
     }
 
@@ -253,9 +301,7 @@ pub async fn get_default_route_interfaces(
 ) -> Result<DefaultRouteInterfaces, super::Error> {
     let mut result = DefaultRouteInterfaces::default();
 
-    // `route get default` only reports the route that matches a lookup of the default route, so
-    // this does not see a default route that is shadowed by another one on a second interface.
-    if let Some(route) = get_default_route(family).await {
+    for route in default_routes(family).await {
         if is_tunnel_like_interface(&route.interface) {
             result.virtual_.insert(route.interface);
         } else {
@@ -277,18 +323,41 @@ fn family_flag(is_ipv4: bool) -> &'static str {
     if is_ipv4 { "-inet" } else { "-inet6" }
 }
 
+/// Returns the prefixes to install for `prefix`: the two halves for a default route, otherwise
+/// `prefix` itself.
+fn split_default_route(prefix: IpNetwork) -> Vec<IpNetwork> {
+    if prefix.prefix() != 0 {
+        return vec![prefix];
+    }
+    let halves = match prefix {
+        IpNetwork::V4(_) => [
+            IpNetwork::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),
+            IpNetwork::new(IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1),
+        ],
+        IpNetwork::V6(_) => [
+            IpNetwork::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1),
+            IpNetwork::new(IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)), 1),
+        ],
+    };
+    halves
+        .into_iter()
+        .map(|half| half.expect("a /1 prefix is valid"))
+        .collect()
+}
+
 fn route_args(
     operation: &str,
-    route: &RequiredRoute,
+    prefix: &IpNetwork,
+    mtu: Option<u16>,
     gateway: Option<IpAddr>,
     interface: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "-n".to_owned(),
         operation.to_owned(),
-        family_flag(route.prefix.is_ipv4()).to_owned(),
+        family_flag(prefix.is_ipv4()).to_owned(),
     ];
-    push_destination(&mut args, &route.prefix);
+    push_destination(&mut args, prefix);
 
     match (gateway, interface) {
         (Some(gateway), Some(interface)) => {
@@ -299,7 +368,7 @@ fn route_args(
         (None, None) => (),
     }
 
-    if let Some(mtu) = route.mtu {
+    if let Some(mtu) = mtu {
         args.extend(["-mtu".to_owned(), mtu.to_string()]);
     }
     args
@@ -349,49 +418,166 @@ async fn run_route(args: &[String]) -> Result<(), Error> {
 
 /// Look up the default route for the address family, or `None` if there is none.
 async fn get_default_route(family: AddressFamily) -> Option<DefaultRoute> {
+    default_routes(family)
+        .await
+        .into_iter()
+        .find(|route| !is_tunnel_like_interface(&route.interface))
+}
+
+/// Returns every default route of `family` in the main routing table, in the order netstat(1)
+/// lists them.
+async fn default_routes(family: AddressFamily) -> Vec<DefaultRoute> {
     let family = match family {
-        AddressFamily::Ipv4 => "-inet",
-        AddressFamily::Ipv6 => "-inet6",
+        AddressFamily::Ipv4 => "inet",
+        AddressFamily::Ipv6 => "inet6",
     };
-    let output = Command::new(ROUTE_BINARY)
-        .args(["-n", "get", family, "default"])
+    let output = match Command::new(NETSTAT_BINARY)
+        .args(["-rn", "-f", family])
         .stdin(Stdio::null())
         .output()
         .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_route_get(&String::from_utf8_lossy(&output.stdout))
+    {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            tracing::warn!(
+                "netstat -rn failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return Vec::new();
+        }
+        Err(error) => {
+            tracing::warn!("Failed to run netstat: {error}");
+            return Vec::new();
+        }
+    };
+    parse_netstat_default_routes(&String::from_utf8_lossy(&output.stdout))
+        .into_iter()
+        .filter_map(|(interface, router_ip)| {
+            let interface_index = interface_index(&interface)?;
+            Some(DefaultRoute {
+                interface,
+                interface_index,
+                router_ip,
+            })
+        })
+        .collect()
 }
 
-fn parse_route_get(output: &str) -> Option<DefaultRoute> {
-    let mut interface = None;
-    let mut router_ip = None;
+/// Parses the `default` rows of `netstat -rn` into (interface, gateway) pairs.
+///
+/// The columns are found from the header row, because they differ between FreeBSD versions and
+/// with `-W`. A gateway that is not an address, such as `link#1`, is returned as `None`.
+fn parse_netstat_default_routes(output: &str) -> Vec<(String, Option<IpAddr>)> {
+    let mut columns = None;
+    let mut routes = Vec::new();
 
     for line in output.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
-            "interface" => interface = Some(value.to_owned()),
-            "gateway" => {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields.first() {
+            Some(&"Destination") => {
+                let gateway = fields.iter().position(|field| *field == "Gateway");
+                let netif = fields.iter().position(|field| *field == "Netif");
+                columns = gateway.zip(netif);
+            }
+            Some(&"default") => {
+                let Some((gateway, netif)) = columns else {
+                    continue;
+                };
+                let Some(interface) = fields.get(netif) else {
+                    continue;
+                };
                 // An IPv6 link-local gateway carries a zone, such as `fe80::1%em0`.
-                let address = value.split('%').next().unwrap_or(value);
-                router_ip = address.parse::<IpAddr>().ok();
+                let router_ip = fields
+                    .get(gateway)
+                    .and_then(|value| value.split('%').next())
+                    .and_then(|value| value.parse::<IpAddr>().ok());
+                routes.push(((*interface).to_owned(), router_ip));
             }
             _ => (),
         }
     }
+    routes
+}
 
-    let interface = interface?;
-    let interface_index = interface_index(&interface)?;
-    Some(DefaultRoute {
-        interface,
-        interface_index,
-        router_ip,
-    })
+/// A `PF_ROUTE` socket, used only to learn that the routing table or an interface changed.
+struct RouteSocket(AsyncFd<OwnedFd>);
+
+impl RouteSocket {
+    fn open() -> io::Result<Self> {
+        // SAFETY: plain socket(2) call; the result is checked before use.
+        let fd = unsafe {
+            libc::socket(
+                libc::PF_ROUTE,
+                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::AF_UNSPEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the descriptor is owned by the `AsyncFd` and closed only when it is dropped.
+        Ok(Self(unsafe { AsyncFd::register(fd) }?))
+    }
+
+    /// Waits for a message about a route, address or interface change.
+    async fn next_change(&self) -> io::Result<()> {
+        let mut buf = [0u8; 2048];
+        loop {
+            let mut guard = self.0.readable().await?;
+            let read = guard.try_io(|fd| {
+                // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match read {
+                Ok(Ok(len)) if is_relevant_route_message(&buf[..len]) => return Ok(()),
+                Ok(Ok(_)) => (),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => (),
+                Ok(Err(error)) => return Err(error),
+                Err(_would_block) => (),
+            }
+        }
+    }
+}
+
+/// Returns whether a routing socket message can change the default routes.
+fn is_relevant_route_message(message: &[u8]) -> bool {
+    // Every routing message starts with `u_short rtm_msglen; u_char rtm_version; u_char rtm_type`.
+    let Some(&message_type) = message.get(3) else {
+        return false;
+    };
+    [
+        libc::RTM_ADD,
+        libc::RTM_DELETE,
+        libc::RTM_CHANGE,
+        libc::RTM_NEWADDR,
+        libc::RTM_DELADDR,
+        libc::RTM_IFINFO,
+        libc::RTM_IFANNOUNCE,
+    ]
+    .contains(&i32::from(message_type))
+}
+
+/// Waits for the next change from the routing socket, or forever without one.
+async fn next_route_change(route_socket: Option<&RouteSocket>) -> io::Result<()> {
+    match route_socket {
+        Some(route_socket) => route_socket.next_change().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sleeps until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn interface_index(name: &str) -> Option<u16> {
@@ -406,20 +592,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_ipv4_default_route() {
-        let output = "   route to: 0.0.0.0\n\
-            destination: 0.0.0.0\n       mask: 0.0.0.0\n    gateway: 10.164.0.1\n        fib: 0\n  \
-            interface: lo0\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
-        let route = parse_route_get(output).unwrap();
-        assert_eq!(route.interface, "lo0");
-        assert_eq!(route.router_ip, Some("10.164.0.1".parse().unwrap()));
+    fn parses_ipv4_default_routes() {
+        let output = "Routing tables\n\nInternet:\n\
+            Destination        Gateway            Flags         Netif Expire\n\
+            default            10.164.0.1         UGS          vtnet0\n\
+            0.0.0.0/1          link#3             US             tun1\n\
+            10.164.0.1         link#1             UHS          vtnet0\n";
+        assert_eq!(
+            parse_netstat_default_routes(output),
+            [("vtnet0".to_owned(), Some("10.164.0.1".parse().unwrap()))]
+        );
     }
 
     #[test]
-    fn parses_link_local_gateway_zone() {
-        let output = "    gateway: fe80::1%lo0\n  interface: lo0\n";
-        let route = parse_route_get(output).unwrap();
-        assert_eq!(route.router_ip, Some("fe80::1".parse().unwrap()));
+    fn parses_wide_output_and_link_gateways() {
+        let output = "Internet6:\n\
+            Destination        Gateway            Flags     Nhop#    Mtu      Netif Expire\n\
+            default            fe80::1%em0        UGS           4   1500        em0\n\
+            default            link#5             US            7   1420       tun1\n";
+        assert_eq!(
+            parse_netstat_default_routes(output),
+            [
+                ("em0".to_owned(), Some("fe80::1".parse().unwrap())),
+                ("tun1".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_default_routes() {
+        let halves = |prefix: &str| -> Vec<String> {
+            split_default_route(prefix.parse().unwrap())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(halves("0.0.0.0/0"), ["0.0.0.0/1", "128.0.0.0/1"]);
+        assert_eq!(halves("::/0"), ["::/1", "8000::/1"]);
+        assert_eq!(halves("192.0.2.1/32"), ["192.0.2.1/32"]);
     }
 
     #[test]
