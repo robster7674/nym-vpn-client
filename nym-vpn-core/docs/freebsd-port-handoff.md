@@ -121,6 +121,15 @@ Known limits:
 - Mixnet mode carries no IPv6 (see above). IPv6 DNS servers are still configured, and their queries are refused by pf,
   so lookups fall back to IPv4 servers.
 
+Test coverage (2026-12-09): 84.5% of the production lines in the FreeBSD files (940 of 1,112), measured with
+`-C instrument-coverage` builds run in the QEMU VM, root-only tests included: tun_ipv6 100%, firewall 91.6%, DNS 84.3%,
+routing 80.7%, IPC authentication 55.8%, offline monitor 54.3%. The gaps are mostly pfctl, route(8) and resolvconf
+failure paths and the reactions to a changing uplink.
+
+To measure it: build the tests with `CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS="-C instrument-coverage"`, run them
+on FreeBSD with `LLVM_PROFILE_FILE=/tmp/cov/%p-%m.profraw`, copy the profiles back, and run `llvm-profdata merge` and
+`llvm-cov report` from the rustup `llvm-tools` component on the same binaries.
+
 ### Cross-checking without a VM
 
 `cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):
