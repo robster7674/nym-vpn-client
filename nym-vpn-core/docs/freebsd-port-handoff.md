@@ -64,8 +64,27 @@ FreeBSD yet. Retest everything above, starting with items 1 and 3.
 - **IPC**: the group check now also runs in debug builds (#5).
 - The two `unused mut` warnings are fixed and the daemon passes clippy for FreeBSD.
 
-Still to check on the VM: whether routes through a tun device disappear when the daemon dies (they should, with the
-device), and that a disconnect no longer hangs.
+### Run on FreeBSD 15.1 in QEMU (2026-12-09)
+
+The branch was cross-built from Linux (daemon, CLI, libwg with cgo, test binaries) and run in a FreeBSD 15.1-RELEASE
+amd64 VM under QEMU. The VM had no route to the Nym network, so nothing was connected. Results:
+
+- All unit tests and all root-only (`#[ignore]`) tests pass: nym-routing 7 (including the routing socket and the /1
+  split), nym-firewall 10 (including applying and resetting a policy, keeping a ruleset with the anchor, and refusing
+  one without it), nym-dns 2, nym-vpnd 1 (core limit).
+- Killing the process that holds a tun device removes the /1 routes through it, and the system default route stays.
+  The interface itself stays, down, and is reused.
+- `nym-vpnd` starts from the rc.d script and answers `nym-vpnc status`.
+- After `kill -9`, daemon(8) restarts `nym-vpnd`, and the new daemon removes rules left in the `nym` anchor and a stale
+  `*.nym` resolvconf record.
+
+Still to check with the Nym network: traffic, DNS and disconnect (items 1 to 3), and the mixnet mode.
+
+To run the same in QEMU: download `FreeBSD-15.1-RELEASE-amd64-ufs.qcow2.xz` from download.freebsd.org, build libwg with
+`CGO_ENABLED=1 GOOS=freebsd CC=<clang wrapper with the sysroot>` and the Rust binaries with that wrapper as
+`CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER` (add `-fuse-ld=lld`), put them on an ISO, and boot with
+`qemu-system-x86_64 -nographic -cdrom payload.iso`. At the loader prompt, `set console=comconsole` before `boot`, or the
+kernel console goes to the emulated screen.
 
 ### Cross-checking without a VM
 
