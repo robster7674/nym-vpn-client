@@ -1904,6 +1904,8 @@ impl TunnelMonitor {
         mtu: u16,
     ) -> Result<AsyncDevice> {
         let tun_device = {
+            // On FreeBSD the address is set with ifconfig after the device exists.
+            #[cfg_attr(target_os = "freebsd", allow(unused_mut))]
             let mut tun_config = tun::Configuration::default();
 
             // rust-tun uses the same name for tunnel type.
@@ -1974,6 +1976,8 @@ impl TunnelMonitor {
         destination: Option<IpAddr>,
         mtu: u16,
     ) -> Result<AsyncDevice> {
+        // On FreeBSD the address is set with ifconfig after the device exists.
+        #[cfg_attr(target_os = "freebsd", allow(unused_mut))]
         let mut tun_config = tun::Configuration::default();
 
         #[cfg(not(target_os = "freebsd"))]
