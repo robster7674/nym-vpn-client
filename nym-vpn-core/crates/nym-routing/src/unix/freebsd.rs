@@ -100,7 +100,9 @@ impl RouteManagerImpl {
     pub(crate) async fn run(mut self, mut manage_rx: mpsc::UnboundedReceiver<RouteManagerCommand>) {
         let route_socket = RouteSocket::open()
             .inspect_err(|error| {
-                tracing::warn!("Failed to open a routing socket, polling the routing table: {error}")
+                tracing::warn!(
+                    "Failed to open a routing socket, polling the routing table: {error}"
+                )
             })
             .ok();
         let poll_interval = if route_socket.is_some() {
