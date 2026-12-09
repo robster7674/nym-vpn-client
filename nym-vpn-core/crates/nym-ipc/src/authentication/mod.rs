@@ -32,7 +32,9 @@ pub(crate) mod error;
 use async_stream::try_stream;
 use tokio_stream::{Stream, StreamExt};
 
-use std::io::Result;
+use std::{io::Result, time::Duration};
+
+use futures::stream::FuturesUnordered;
 
 use crate::auth_result::{AuthenticaticationQuery, AuthenticaticationResult};
 
@@ -141,43 +143,201 @@ async fn authorized_stream(
         AuthenticaticationResult::Accepted
     };
 
-    if !AuthenticaticationQuery::recv(&mut *stream).await.status() {
-        tracing::warn!("Query not recognized");
+    // A client that never sends its query must not hold the connection open.
+    match tokio::time::timeout(QUERY_TIMEOUT, AuthenticaticationQuery::recv(&mut *stream)).await {
+        Ok(query) if query.status() => {}
+        Ok(_) => tracing::warn!("Query not recognized"),
+        Err(_) => tracing::warn!("Client did not send its query in time"),
     }
 
     result
 }
 
+/// How long a client has to send its query after connecting.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for authenticating one connection. It is longer than the
+/// polkit prompt on Linux, which waits up to a minute for the user.
+const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(90);
+/// Connections being authenticated at the same time. Further connections wait
+/// in the listen backlog.
+const MAX_PENDING_AUTHENTICATIONS: usize = 32;
+/// Pause after a failed accept, such as when the daemon runs out of file
+/// descriptors, so the loop does not spin.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Authenticates one connection and answers the client. Returns the stream
+/// when the client was accepted.
+async fn authenticate(
+    mut stream: Transport,
+    auth_material: Option<AuthenticationMaterial>,
+) -> Option<Transport> {
+    let handshake = async {
+        match authorized_stream(&mut stream, auth_material).await {
+            AuthenticaticationResult::Accepted => {
+                authorize(&mut stream).await;
+                true
+            }
+            result => {
+                result.send(&mut stream).await;
+                false
+            }
+        }
+    };
+    match tokio::time::timeout(AUTHENTICATION_TIMEOUT, handshake).await {
+        Ok(true) => Some(stream),
+        Ok(false) => None,
+        Err(_) => {
+            tracing::warn!("Client authentication timed out");
+            None
+        }
+    }
+}
+
+enum Next {
+    Shutdown,
+    Authenticated(Option<Transport>),
+    Accepted(Option<Result<Transport>>),
+}
+
 impl<T: Unpin + Stream<Item = Result<Transport>>> AuthenticationLayer<T> {
+    /// Accepts connections and yields those that pass authentication.
+    ///
+    /// Connections are authenticated concurrently, so one client that stalls
+    /// the handshake cannot block the others, and a failed accept is logged
+    /// instead of ending the server.
     fn stream(mut self) -> impl Stream<Item = Result<Transport>> {
         try_stream! {
+            let mut pending = FuturesUnordered::new();
             loop {
                 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
                 let shutdown_signal = std::future::pending::<()>();
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 let shutdown_signal = self.shutdown_token.cancelled();
 
-                let next_stream = tokio::select! {
-                    _ = shutdown_signal => {
-                        break;
-                    }
-                    stream = self.listener.next() => {
-                        stream
-                    }
+                let can_accept = pending.len() < MAX_PENDING_AUTHENTICATIONS;
+                let next = tokio::select! {
+                    _ = shutdown_signal => Next::Shutdown,
+                    Some(stream) = pending.next(), if !pending.is_empty() => Next::Authenticated(stream),
+                    stream = self.listener.next(), if can_accept => Next::Accepted(stream),
                 };
-                let Some(stream) = next_stream else {
-                    break;
-                };
-                let mut stream = stream?;
-                match authorized_stream(&mut stream, self.auth_material.clone()).await {
-                    AuthenticaticationResult::Accepted => {
-                        authorize(&mut stream).await;
-                        yield stream;
+                match next {
+                    Next::Shutdown | Next::Accepted(None) => break,
+                    Next::Authenticated(Some(stream)) => yield stream,
+                    Next::Authenticated(None) => {}
+                    Next::Accepted(Some(Ok(stream))) => {
+                        pending.push(authenticate(stream, self.auth_material.clone()));
                     }
-                    result => result.send(stream).await,
+                    Next::Accepted(Some(Err(err))) => {
+                        tracing::error!("Failed to accept a client connection: {err}");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    }
                 }
-
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tokio_util::sync::CancellationToken;
+
+    type Incoming = mpsc::UnboundedSender<Result<Transport>>;
+
+    /// An authentication layer without checks, fed by a channel of connections.
+    fn layer() -> (
+        Incoming,
+        CancellationToken,
+        impl Stream<Item = Result<Transport>>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let layer =
+            AuthenticationLayer::new(UnboundedReceiverStream::new(rx), None, shutdown.clone());
+        (tx, shutdown, layer.stream())
+    }
+
+    /// Returns the server end of a new connection and its client end.
+    fn connection() -> (Transport, Transport) {
+        Transport::pair().unwrap()
+    }
+
+    async fn handshake(client: &mut Transport) -> AuthenticaticationResult {
+        AuthenticaticationQuery::query(&mut *client).await;
+        AuthenticaticationResult::recv(&mut *client).await
+    }
+
+    #[tokio::test]
+    async fn a_stalled_client_does_not_block_others() {
+        let (tx, _shutdown, stream) = layer();
+        tokio::pin!(stream);
+
+        // The first client connects and never sends its query.
+        let (stalled, _stalled_client) = connection();
+        tx.send(Ok(stalled)).unwrap();
+        let (server, mut client) = connection();
+        tx.send(Ok(server)).unwrap();
+
+        let (result, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(handshake(&mut client), stream.next())
+        })
+        .await
+        .expect("the second client waited for the stalled one");
+        assert_eq!(result, AuthenticaticationResult::Accepted);
+        assert!(matches!(accepted, Some(Ok(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_sends_no_query_is_answered_after_the_timeout() {
+        let (tx, _shutdown, stream) = layer();
+        tokio::pin!(stream);
+        let (server, mut client) = connection();
+        tx.send(Ok(server)).unwrap();
+
+        let accepted = stream.next().await;
+        assert!(matches!(accepted, Some(Ok(_))));
+        assert_eq!(
+            client.read_u8().await.unwrap(),
+            u8::from(AuthenticaticationResult::Accepted)
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_errors_do_not_end_the_server() {
+        let (tx, _shutdown, stream) = layer();
+        tokio::pin!(stream);
+        tx.send(Err(std::io::Error::other("too many open files")))
+            .unwrap();
+        let (server, mut client) = connection();
+        tx.send(Ok(server)).unwrap();
+
+        let (result, accepted) = tokio::join!(handshake(&mut client), stream.next());
+        assert_eq!(result, AuthenticaticationResult::Accepted);
+        assert!(matches!(accepted, Some(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_the_server_while_a_client_stalls() {
+        let (tx, shutdown, stream) = layer();
+        tokio::pin!(stream);
+        let (stalled, _stalled_client) = connection();
+        tx.send(Ok(stalled)).unwrap();
+
+        shutdown.cancel();
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("shutdown waited for the stalled client");
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_with_its_listener() {
+        let (tx, _shutdown, stream) = layer();
+        tokio::pin!(stream);
+        drop(tx);
+        assert!(stream.next().await.is_none());
     }
 }

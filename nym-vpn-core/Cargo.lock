@@ -6679,6 +6679,7 @@ dependencies = [
  "async-trait",
  "block2",
  "cc",
+ "futures",
  "hyper-util",
  "nix 0.31.3",
  "nym-windows",
