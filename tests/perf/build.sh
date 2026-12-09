@@ -17,15 +17,24 @@ if [[ -n "$plant" ]]; then
   patch=$here/plants/$plant.patch
   [[ -f "$patch" ]] || { echo "no plants/$plant.patch" >&2; exit 2; }
 fi
-settings=$({ cat "$(realpath "$0")" ${patch:+"$patch"}; echo "${RUSTFLAGS:-}"; } | sha256sum | cut -c1-12)
+# The settings also cover what the caller's environment would change in the build.
+settings=$({ cat "$(realpath "$0")" ${patch:+"$patch"}; env | sort | grep -E '^(RUSTFLAGS|RUSTC[A-Z_]*|CARGO_(PROFILE|BUILD|ENCODED)_[A-Z_]*)=' || true; } \
+  | sha256sum | cut -c1-12)
 cache=${NYM_PERF_BIN_CACHE:-$HOME/.cache/nym-perf-bin}
 entry=$cache/$commit-${plant:-clean}-$settings-$(uname -m)
 files=(nym-vpnd nym-vpnc COMMIT PLANT)
+# Entries unused for 30 days go, and so do interrupted copies; nothing else in the folder is touched.
+prune() {
+  [[ -d "$cache" ]] || return 0
+  find "$cache" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/([0-9a-f]{40}-[^/]*|\.tmp\.[^/]*)' -mtime +30 \
+    -exec rm -rf {} + || true
+}
 if [[ -x "$entry/nym-vpnd" && -x "$entry/nym-vpnc" && -f "$entry/COMMIT" && -f "$entry/PLANT" ]]; then
   echo "reusing the build of ${commit:0:12} ${plant:-clean}"
   mkdir -p "$bin_dir"
   (cd "$entry" && cp "${files[@]}" "$bin_dir/")
   touch "$entry"  # entries are dropped by age since their last use
+  prune
   exit 0
 fi
 
@@ -75,8 +84,9 @@ cp "$CARGO_TARGET_DIR/release/nym-vpnd" "$CARGO_TARGET_DIR/release/nym-vpnc" "$b
 echo "$commit" > "$bin_dir/COMMIT"
 echo "$plant" > "$bin_dir/PLANT"
 
-# Into the cache by rename, so an interrupted copy never looks like an entry. Entries unused for 30 days go, and so
-# do interrupted copies. A full disk here costs the reuse, not the build.
+# Into the cache by rename, so an interrupted copy never looks like an entry. A full disk here costs the reuse, not
+# the build.
+tmp=""
 { mkdir -p "$cache" && tmp=$(mktemp -d "$cache/.tmp.XXXXXX") && (cd "$bin_dir" && cp "${files[@]}" "$tmp/") \
-  && rm -rf "$entry" && mv "$tmp" "$entry"; } || echo "WARNING: could not keep the build in $cache" >&2
-find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} + || true
+  && rm -rf "$entry" && mv "$tmp" "$entry"; } || { echo "WARNING: could not keep the build in $cache" >&2; rm -rf "${tmp:-/nonexistent}"; }
+prune

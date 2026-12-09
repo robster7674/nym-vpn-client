@@ -287,9 +287,10 @@ def cmd_daemon_check(args) -> int:
         with run.oncpu(), run.offcpu():
             run.measure(body)
         result = run.finish()
+        exited = daemon.proc.poll()  # still up after the recordings were processed, or it died on the way
         stopped = daemon.stop()
         oncpu, offcpu_text = _read(run.dir / "oncpu.folded"), _read(run.dir / "offcpu.folded")
-        found = daemoncheck.problems(oncpu, offcpu_text, result["metrics"], stopped)
+        found = daemoncheck.problems(oncpu, offcpu_text, result["metrics"], exited, stopped)
         if "processing_error" in result:
             found.append(result["processing_error"])
         result["oncpu"] = daemoncheck.folded_stats(oncpu or "")
@@ -305,7 +306,7 @@ def cmd_daemon_check(args) -> int:
     if not found:
         on = result["oncpu"]
         print(f"daemon check passed: {on['own']} of {on['total']} on-CPU samples in the daemon's own code, "
-              f"{on['unknown_frames_pct']}% of frames unnamed; {result['offcpu']['total'] / 1000:.0f} ms of waits")
+              f"{on['unnamed_frames_pct']}% of frames unnamed; {result['offcpu']['total'] / 1000:.0f} ms of waits")
     return 1 if found else 0
 
 

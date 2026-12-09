@@ -154,7 +154,7 @@ class ReportTest(unittest.TestCase):
 class DaemonCheckTest(unittest.TestCase):
     """The command around daemoncheck.problems: the daemon and the recordings are stand-ins."""
 
-    def check(self, oncpu, start=None, stopped=True):
+    def check(self, oncpu, start=None, stopped=True, exited=None):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         test = self
@@ -164,6 +164,7 @@ class DaemonCheckTest(unittest.TestCase):
 
             def __init__(self, cfg):
                 test.daemon = self
+                self.proc = mock.Mock(poll=mock.Mock(return_value=exited))
                 self.asked = 0
                 self.closed = False
 
@@ -222,6 +223,11 @@ class DaemonCheckTest(unittest.TestCase):
         code, _, err, _ = self.check("nym-vpnd;nym_vpnd::main 4\n", stopped=False)
         self.assertEqual(code, 1)
         self.assertIn("SIGTERM", err)
+
+    def test_daemon_that_died_during_the_check_fails(self):
+        code, _, err, _ = self.check("nym-vpnd;nym_vpnd::main 4\n", exited=101)
+        self.assertEqual(code, 1)
+        self.assertIn("exited by itself with 101", err)
 
     def test_daemon_that_does_not_start_fails_and_is_closed(self):
         code, _, err, written = self.check("", start=RuntimeError("nym-vpnd exited with 1, see nym-vpnd.log"))

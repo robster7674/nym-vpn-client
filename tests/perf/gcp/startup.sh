@@ -5,7 +5,7 @@
 #
 # Metadata: nym-perf-repo (clone URL, default the robster7674 fork), nym-perf-bucket (gs://...), nym-perf-plan (a plans/ file name or a gs:// URL, default weekly.txt; "prepare"
 # checks perf, builds every line of plans/trial.txt and checks each build's daemon without connecting, so no test
-# account is needed yet, and the builds are there for the first runs),
+# account is needed yet, and the release builds are there for the first runs; develop's too if upstream has not moved),
 # nym-perf-iperf-instance (the iperf3 server VM in this zone, optional: started here, stopped at the end).
 # Secrets: nym-perf-mnemonic; optional nym-perf-iperf-password with nym-perf-iperf-public-key (throughput is skipped
 # without them), nym-perf-dumptriage-key (full scope: uploads and comparisons).
@@ -83,6 +83,10 @@ if [[ "$PLAN" == prepare ]]; then
   out=$HOME_DIR/results/prepare-$STAMP
   mkdir -p "$out"
   (cd $REPO/tests/perf && python3 -m perfrun self-test --out "$out/self-test") || echo "SELF-TEST FAILED"
+  daemon_check() {  # <build name> <folder suffix>
+    (cd $REPO/tests/perf && python3 -m perfrun daemon-check --bin-dir "$out/bin-$1" --out "$out/daemon-check-$1$2" < /dev/null)
+  }
+  oldest=""
   while read -r ref label _ || [[ -n "$ref" ]]; do
     [[ -z "$ref" || "$ref" == \#* ]] && continue
     plant=""
@@ -94,10 +98,16 @@ if [[ "$PLAN" == prepare ]]; then
     fi
     echo "built $ref $label"
     # Each build under the harness as far as it goes without an account: the daemon starts, answers and profiles.
-    (cd $REPO/tests/perf && python3 -m perfrun daemon-check --bin-dir "$out/bin-$name" --out "$out/daemon-check-$name" < /dev/null) \
-      && echo "daemon check passed $ref $label" || echo "DAEMON CHECK FAILED $ref $label"
+    daemon_check "$name" "" && echo "daemon check passed $ref $label" || echo "DAEMON CHECK FAILED $ref $label"
+    oldest=${oldest:-$name}
   done < $REPO/tests/perf/plans/trial.txt
-  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*' "$out" "$BUCKET/prepare/$(basename "$out")" && rm -rf "$out"
+  # A plan's second pass starts its oldest release on what the newest daemon left on disk: try that here too.
+  if [[ -n "$oldest" ]]; then
+    daemon_check "$oldest" -after-newest && echo "daemon check passed $oldest after the newest" \
+      || echo "DAEMON CHECK FAILED $oldest after the newest"
+  fi
+  # Not the binaries (the cache has them) nor the daemon checks' recordings: their folded stacks and results are enough.
+  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*|(^|.*/)daemon-check-.*\.data$' "$out" "$BUCKET/prepare/$(basename "$out")" && rm -rf "$out"
   exit 0
 fi
 

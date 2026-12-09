@@ -63,11 +63,14 @@ overrides so older refs build the same way, with the Rust version from that ref'
 prebuilt std has no frame pointers, so a few stacks through std are cut short; `--callgraph dwarf` avoids that at
 much larger recordings.
 A build takes over half an hour, so `build.sh` keeps the binaries per commit and plant (`NYM_PERF_BIN_CACHE`, default
-`~/.cache/nym-perf-bin`) and reuses them; a change to `build.sh` or to the plant's patch builds again, and entries unused
-for 30 days are deleted.
+`~/.cache/nym-perf-bin`) and reuses them; a change to `build.sh`, to the plant's patch or to the Cargo and rustc settings
+in the environment builds again, and entries unused for 30 days are deleted.
 On-CPU samples use the `cpu-clock` timer: cloud VMs have no PMU for perf's default `cycles` event.
 
 ## Run plans
+
+The plans name `upstream/develop`: in a clone of the fork, add nymtech's repo as the `upstream` remote and fetch it
+first (the VM does that at every boot).
 
 A plan has one build per line: `<ref> <label> [perfrun run arguments]`. The label is `clean`, or `plant-<name>`.
 
@@ -101,8 +104,9 @@ all labelled `purpose=nym-perf`:
 5. Copies the boot's log to the bucket (`logs/`) and powers the VM off, whether the run succeeded or not.
 
 With `nym-perf-plan=prepare`, it runs the self-test, builds every line of `plans/trial.txt` and runs `daemon-check` on
-each build, all without connecting, so everything is ready before a test account exists. The log says
-`built`/`BUILD FAILED` and `daemon check passed`/`DAEMON CHECK FAILED` per line.
+each build, all without connecting, so problems show before a test account exists. The log says
+`built`/`BUILD FAILED` and `daemon check passed`/`DAEMON CHECK FAILED` per line. The release builds are reused by the
+next run; the `upstream/develop` ones only if upstream has not moved since.
 
 The plans build `upstream/develop` and upstream's release tags, which the VM fetches at every boot. Only the harness
 and the plants come from this fork's develop, which nothing keeps in sync with upstream.

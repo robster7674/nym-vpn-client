@@ -116,6 +116,8 @@ class BuildTest(unittest.TestCase):
         self.assertEqual((self.tmp / "b" / "nym-vpnd").read_text(), "planted more\n")
         self.build("main", "c", "slow", RUSTFLAGS="-C target-cpu=native")
         self.assertEqual(self.builds(), 3)
+        self.build("main", "d", "slow", CARGO_PROFILE_RELEASE_LTO="off")
+        self.assertEqual(self.builds(), 4)
 
     def test_half_an_entry_is_not_reused(self):
         self.build("main", "a")
@@ -128,17 +130,26 @@ class BuildTest(unittest.TestCase):
     def test_old_entries_are_dropped_and_used_ones_kept(self):
         self.build("main", "a")
         used = next(p for p in (self.tmp / "cache").iterdir())
-        stale = self.tmp / "cache" / "0000-clean-old-x86_64"
-        stale.mkdir()
+        stale = self.tmp / "cache" / f"{'0' * 40}-clean-old-x86_64"
+        interrupted = self.tmp / "cache" / ".tmp.abc123"
+        not_ours = self.tmp / "cache" / "someone-elses-folder"
         long_ago = 1_600_000_000
-        os.utime(stale, (long_ago, long_ago))
+        for folder in (stale, interrupted, not_ours):
+            folder.mkdir()
+            os.utime(folder, (long_ago, long_ago))
         os.utime(used, (long_ago, long_ago))
         self.build("main", "b")  # reused: its age starts again
-        (self.repo / "nym-vpn-core" / "marker.txt").write_text("changed\n")
-        self.commit("second")
-        self.build("main", "c")  # a build prunes
-        self.assertFalse(stale.exists())
+        self.assertFalse(stale.exists())  # a reuse prunes, and so does a build
+        self.assertFalse(interrupted.exists())
+        self.assertTrue(not_ours.exists())
         self.assertTrue(used.exists())
+
+    def test_cache_that_cannot_be_written_costs_the_reuse_only(self):
+        (self.tmp / "cache").write_text("a file where the folder should be")
+        built = self.build("main", "a")
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertIn("could not keep", built.stderr)
+        self.assertEqual((self.tmp / "a" / "nym-vpnd").read_text(), "clean\n")
 
     def test_failures_are_loud(self):
         self.assertEqual(self.build("no-such-ref", "a").returncode, 2)
