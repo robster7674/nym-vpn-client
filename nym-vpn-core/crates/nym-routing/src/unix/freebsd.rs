@@ -665,6 +665,23 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// The routing socket reports a route that route(8) adds, requires root.
+    #[tokio::test]
+    #[ignore = "changes the routing table of the machine, requires root"]
+    async fn routing_socket_reports_route_changes() {
+        let socket = RouteSocket::open().unwrap();
+        let route = |op: &str| {
+            std::process::Command::new(ROUTE_BINARY)
+                .args(["-n", op, "-host", "198.51.100.99", "-interface", "lo0"])
+                .status()
+                .unwrap()
+        };
+        assert!(route("add").success());
+        let change = tokio::time::timeout(Duration::from_secs(5), socket.next_change()).await;
+        route("delete");
+        change.expect("no routing message within 5 s").unwrap();
+    }
+
     /// Adds routes to the system routing table, requires root.
     #[tokio::test]
     #[ignore = "changes the routing table of the machine, requires root"]
