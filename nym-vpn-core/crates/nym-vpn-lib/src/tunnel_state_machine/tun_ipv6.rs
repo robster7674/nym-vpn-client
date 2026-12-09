@@ -134,4 +134,30 @@ mod tests {
             ["tun0", "inet6", "fd00::2", "prefixlen", "128"]
         );
     }
+
+    /// Configures a real tun device, requires root.
+    #[test]
+    #[ignore = "creates a tun device, requires root"]
+    fn configures_a_tun_device() {
+        let ifconfig = |args: &[&str]| {
+            let output = Command::new("ifconfig").args(args).output().unwrap();
+            assert!(output.status.success(), "ifconfig {args:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        ifconfig(&["tun8", "create"]);
+
+        set_ipv4_addr("tun8", Ipv4Addr::new(10, 8, 0, 2), None, 1280).unwrap();
+        set_ipv6_addr("tun8", "fd00:8::2".parse().unwrap()).unwrap();
+        let config = ifconfig(&["tun8"]);
+        ifconfig(&["tun8", "destroy"]);
+
+        assert!(config.contains("inet 10.8.0.2 --> 10.8.0.2"), "{config}");
+        assert!(config.contains("mtu 1280"), "{config}");
+        assert!(config.contains("inet6 fd00:8::2"), "{config}");
+        assert!(config.contains("UP"), "{config}");
+
+        // Errors of ifconfig are reported.
+        assert!(set_ipv4_addr("tun8", Ipv4Addr::new(10, 8, 0, 2), None, 1280).is_err());
+        assert!(set_ipv6_addr("tun8", "fd00:8::2".parse().unwrap()).is_err());
+    }
 }

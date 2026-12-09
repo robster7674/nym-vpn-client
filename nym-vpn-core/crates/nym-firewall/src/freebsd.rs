@@ -1072,20 +1072,22 @@ mod tests {
         assert!(!state_is_allowed(&two_hop, physical, remote));
     }
 
-    const STATES_VV: &str = "No ALTQ support in kernel\n\
-ALTQ related functions disabled\n\
-all tcp 10.0.2.15:40028 -> 10.0.2.2:22       ESTABLISHED:ESTABLISHED\n\
-   [463826616 + 65536]  [0 + 256]\n\
-   age 00:00:00, expires in 00:01:30, 1:1 pkts, 60:40 bytes, anchor 0, rule 0\n\
-   id: b67b196b00000000 creatorid: 1453ddff\n\
-   origif: vtnet0\n\
-all udp 10.0.2.15:41000 -> 203.0.113.7:51820       MULTIPLE:MULTIPLE\n\
-   age 00:01:00, expires in 00:00:59, 9:9 pkts, 900:900 bytes, rule 3\n\
-   id: b77b196b00000000 creatorid: 1453ddff\n\
-all tcp 10.0.2.15:41001 -> 203.0.113.7:443       ESTABLISHED:ESTABLISHED\n\
-   id: b87b196b00000000 creatorid: 1453ddff\n\
-all icmp 10.0.2.15:16901 -> 10.0.2.2:8       0:0\n\
-   age 00:00:00, expires in 00:00:10, 1:1 pkts, 84:84 bytes, anchor 0, rule 0\n";
+    // Raw string: the indentation of the detail lines is part of the format.
+    const STATES_VV: &str = r#"No ALTQ support in kernel
+ALTQ related functions disabled
+all tcp 10.0.2.15:40028 -> 10.0.2.2:22       ESTABLISHED:ESTABLISHED
+   [463826616 + 65536]  [0 + 256]
+   age 00:00:00, expires in 00:01:30, 1:1 pkts, 60:40 bytes, anchor 0, rule 0
+   id: b67b196b00000000 creatorid: 1453ddff
+   origif: vtnet0
+all udp 10.0.2.15:41000 -> 203.0.113.7:51820       MULTIPLE:MULTIPLE
+   age 00:01:00, expires in 00:00:59, 9:9 pkts, 900:900 bytes, rule 3
+   id: b77b196b00000000 creatorid: 1453ddff
+all tcp 10.0.2.15:41001 -> 203.0.113.7:443       ESTABLISHED:ESTABLISHED
+   id: b87b196b00000000 creatorid: 1453ddff
+all icmp 10.0.2.15:16901 -> 10.0.2.2:8       0:0
+   age 00:00:00, expires in 00:00:10, 1:1 pkts, 84:84 bytes, anchor 0, rule 0
+"#;
 
     #[test]
     fn parses_verbose_pf_states() {

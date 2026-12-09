@@ -119,6 +119,37 @@ mod tests {
         assert!(user_in_group(me, Some(user.gid)));
     }
 
+    fn material(nym_vpn_gid: Option<Gid>) -> AuthenticationMaterial {
+        AuthenticationMaterial {
+            disable_client_verification: false,
+            nym_vpn_gid,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    /// The peer of a socket pair is this process, so its user decides.
+    #[tokio::test]
+    async fn authenticates_by_peer_credentials() {
+        let (mut stream, _peer) = Transport::pair().unwrap();
+        let me = Uid::current();
+        let user = User::from_uid(me).unwrap().unwrap();
+
+        assert!(
+            is_authenticated(&mut stream, material(Some(user.gid)))
+                .await
+                .is_ok()
+        );
+        let without_group = is_authenticated(&mut stream, material(None)).await;
+        if me.is_root() {
+            assert!(without_group.is_ok());
+        } else {
+            assert!(matches!(
+                without_group,
+                Err(AuthenticationError::AuthorizationDenied)
+            ));
+        }
+    }
+
     #[test]
     fn verification_is_skipped_only_when_disabled() {
         assert!(skip_authentication_checks(true));

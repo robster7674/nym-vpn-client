@@ -173,6 +173,36 @@ mod tests {
         assert_eq!(names, ["tun2.nym"]);
     }
 
+    /// Removes a record left by an earlier daemon, requires root.
+    #[test]
+    #[ignore = "changes /etc/resolv.conf, requires root"]
+    fn removes_stale_records() {
+        let mut add = std::process::Command::new(RESOLVCONF)
+            .args(["-x", "-a", "tun9.nym"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = add.stdin.take().unwrap();
+            stdin.write_all(b"nameserver 127.9.9.9\n").unwrap();
+        }
+        assert!(add.wait().unwrap().success());
+        let listing = || {
+            let output = std::process::Command::new(RESOLVCONF)
+                .args(["-i"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        assert!(listing().contains("tun9.nym"));
+
+        remove_stale_records();
+        assert!(!listing().contains("tun9.nym"), "{}", listing());
+        let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap();
+        assert!(!resolv_conf.contains("127.9.9.9"), "{resolv_conf}");
+    }
+
     /// Registers DNS servers with resolvconf, requires root.
     #[tokio::test]
     #[ignore = "changes /etc/resolv.conf, requires root"]

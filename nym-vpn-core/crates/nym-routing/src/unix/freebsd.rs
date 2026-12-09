@@ -286,22 +286,7 @@ impl RouteManagerImpl {
             return;
         }
 
-        let mut events = Vec::new();
-        match (&self.default_routes.0, &current.0) {
-            (_, Some(_)) if self.default_routes.0 != current.0 => {
-                events.push(DefaultRouteEvent::AddedOrChangedV4)
-            }
-            (Some(_), None) => events.push(DefaultRouteEvent::RemovedV4),
-            _ => (),
-        }
-        match (&self.default_routes.1, &current.1) {
-            (_, Some(_)) if self.default_routes.1 != current.1 => {
-                events.push(DefaultRouteEvent::AddedOrChangedV6)
-            }
-            (Some(_), None) => events.push(DefaultRouteEvent::RemovedV6),
-            _ => (),
-        }
-
+        let events = default_route_events(&self.default_routes, &current);
         self.default_routes = current;
 
         if self
@@ -315,6 +300,24 @@ impl RouteManagerImpl {
         self.listeners
             .retain(|listener| events.iter().all(|event| listener.send(*event).is_ok()));
     }
+}
+
+type DefaultRoutes = (Option<DefaultRoute>, Option<DefaultRoute>);
+
+/// The events that tell listeners how the default routes changed from `old` to `new`.
+fn default_route_events(old: &DefaultRoutes, new: &DefaultRoutes) -> Vec<DefaultRouteEvent> {
+    let mut events = Vec::new();
+    match (&old.0, &new.0) {
+        (_, Some(_)) if old.0 != new.0 => events.push(DefaultRouteEvent::AddedOrChangedV4),
+        (Some(_), None) => events.push(DefaultRouteEvent::RemovedV4),
+        _ => (),
+    }
+    match (&old.1, &new.1) {
+        (_, Some(_)) if old.1 != new.1 => events.push(DefaultRouteEvent::AddedOrChangedV6),
+        (Some(_), None) => events.push(DefaultRouteEvent::RemovedV6),
+        _ => (),
+    }
+    events
 }
 
 /// Get every interface currently holding a default route for the given address family.
@@ -704,6 +707,46 @@ mod tests {
         assert!(only_ppp.physical.contains("tun0") && only_ppp.virtual_.is_empty());
         let both = classify_default_routes(vec![em0, ppp]);
         assert!(both.physical.contains("em0") && both.virtual_.contains("tun0"));
+    }
+
+    #[test]
+    fn default_route_changes_become_events() {
+        let route = |interface: &str, ip: &str| DefaultRoute {
+            interface: interface.to_owned(),
+            interface_index: 1,
+            router_ip: Some(ip.parse().unwrap()),
+        };
+        let events = |old: DefaultRoutes, new: DefaultRoutes| -> Vec<String> {
+            default_route_events(&old, &new)
+                .iter()
+                .map(|event| format!("{event:?}"))
+                .collect()
+        };
+        let v4 = route("em0", "192.168.1.1");
+        let v6 = route("em0", "fe80::1");
+
+        assert!(events((None, None), (None, None)).is_empty());
+        assert!(events((Some(v4.clone()), None), (Some(v4.clone()), None)).is_empty());
+        assert_eq!(
+            events((None, None), (Some(v4.clone()), Some(v6.clone()))),
+            ["AddedOrChangedV4", "AddedOrChangedV6"]
+        );
+        assert_eq!(
+            events((Some(v4.clone()), Some(v6.clone())), (None, None)),
+            ["RemovedV4", "RemovedV6"]
+        );
+        // A new gateway on the same interface is a change.
+        assert_eq!(
+            events(
+                (Some(v4.clone()), Some(v6.clone())),
+                (Some(route("em0", "192.168.1.254")), Some(v6))
+            ),
+            ["AddedOrChangedV4"]
+        );
+        assert_eq!(
+            events((Some(v4), None), (Some(route("wlan0", "10.0.0.1")), None)),
+            ["AddedOrChangedV4"]
+        );
     }
 
     #[test]

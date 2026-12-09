@@ -91,3 +91,33 @@ pub async fn spawn_monitor(
 
     Ok(ConnectivityHandle { state })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Follows the default routes of the machine, which needs one.
+    #[tokio::test]
+    #[ignore = "reads the routing table of the machine, which needs a default route"]
+    async fn reports_the_default_routes_of_the_machine() {
+        let route_manager = RouteManagerHandle::spawn().await.unwrap();
+        let (notify_tx, _notify_rx) = watch::channel(Connectivity::PresumeOnline);
+        let shutdown_token = CancellationToken::new();
+
+        let handle = spawn_monitor(notify_tx, route_manager.clone(), shutdown_token.clone())
+            .await
+            .unwrap();
+        let (v4, v6) = route_manager.get_default_routes().await.unwrap();
+        assert_eq!(
+            handle.connectivity().await,
+            Connectivity::Status {
+                ipv4: v4.is_some(),
+                ipv6: v6.is_some(),
+            }
+        );
+        assert!(handle.connectivity().await.is_online());
+
+        shutdown_token.cancel();
+        route_manager.stop().await;
+    }
+}
