@@ -1041,6 +1041,7 @@ impl TunnelMonitor {
         registration_result: MixnetRegistrationResult,
     ) -> Result<StartTunnelResult> {
         let assigned_addresses = registration_result.assigned_addresses;
+        let enable_ipv6 = self.enable_mixnet_ipv6();
         let mtu = if let Some(mtu) = self
             .tunnel_parameters
             .tunnel_settings
@@ -1073,8 +1074,7 @@ impl TunnelMonitor {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tun_device = Self::create_mixnet_device(
             assigned_addresses.interface_addresses.ipv4,
-            self.enable_ipv6()
-                .then_some(assigned_addresses.interface_addresses.ipv6),
+            enable_ipv6.then_some(assigned_addresses.interface_addresses.ipv6),
             mtu,
         )
         .await?;
@@ -1085,7 +1085,7 @@ impl TunnelMonitor {
                 assigned_addresses.interface_addresses.ipv4,
             ))];
 
-            if self.enable_ipv6() {
+            if enable_ipv6 {
                 interface_addresses.push(IpNetwork::V6(Ipv6Network::from(
                     assigned_addresses.interface_addresses.ipv6,
                 )));
@@ -1126,7 +1126,7 @@ impl TunnelMonitor {
                 entry_gateway_address: assigned_addresses.entry_mixnet_gateway_ip,
             };
 
-            self.set_routes(routing_config, self.enable_ipv6()).await?;
+            self.set_routes(routing_config, enable_ipv6).await?;
         }
 
         let tunnel_conn_data = TunnelConnectionData::Mixnet(MixnetConnectionData {
@@ -1135,15 +1135,11 @@ impl TunnelMonitor {
             entry_ip: assigned_addresses.entry_mixnet_gateway_ip,
             exit_ip: assigned_addresses.exit_mixnet_gateway_ip,
             ipv4: assigned_addresses.interface_addresses.ipv4,
-            ipv6: self
-                .tunnel_parameters
-                .tunnel_settings
-                .enable_ipv6
-                .then_some(assigned_addresses.interface_addresses.ipv6),
+            ipv6: enable_ipv6.then_some(assigned_addresses.interface_addresses.ipv6),
         });
 
         let mut ips = vec![IpAddr::V4(assigned_addresses.interface_addresses.ipv4)];
-        if self.enable_ipv6() {
+        if enable_ipv6 {
             ips.push(IpAddr::V6(assigned_addresses.interface_addresses.ipv6));
         }
         let tunnel_metadata = TunnelMetadata {
@@ -1936,6 +1932,21 @@ impl TunnelMonitor {
 
     fn enable_ipv6(&self) -> bool {
         self.tunnel_parameters.tunnel_settings.enable_ipv6
+    }
+
+    /// Whether the mixnet tunnel carries IPv6.
+    ///
+    /// Not on FreeBSD: the tun crate opens the device without `TUNSIFHEAD`, and a tun device
+    /// in that mode drops every packet that is not IPv4. Without IPv6 on the tunnel, the
+    /// firewall blocks IPv6 and applications fall back to IPv4 instead of losing packets.
+    fn enable_mixnet_ipv6(&self) -> bool {
+        if cfg!(target_os = "freebsd") {
+            if self.enable_ipv6() {
+                tracing::warn!("IPv6 is not supported in mixnet mode on FreeBSD yet");
+            }
+            return false;
+        }
+        self.enable_ipv6()
     }
 
     fn create_icmp_probe(&self, exit_tunnel_metadata: &TunnelMetadata) -> Result<IcmpProbe> {

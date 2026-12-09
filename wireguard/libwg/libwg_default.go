@@ -41,6 +41,8 @@ func wgTurnOn(mtu int, cSettings *C.char, fd int, logSink LogSink, logContext Lo
 
 	if err := prepareTunFd(fd); err != nil {
 		logger.Errorf("%s\n", err)
+		// The caller gave up ownership of fd, so close it here instead of leaking the tun.
+		os.NewFile(uintptr(fd), "").Close()
 		return ERROR_GENERAL_FAILURE
 	}
 

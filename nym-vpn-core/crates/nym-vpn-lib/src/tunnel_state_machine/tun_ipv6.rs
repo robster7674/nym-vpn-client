@@ -22,16 +22,18 @@ pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
 
 #[cfg(target_os = "freebsd")]
 pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
-    Command::new("ifconfig")
-        .args([
-            device_name,
-            "inet6",
-            &ipv6_addr.to_string(),
-            "prefixlen",
-            "128",
-        ])
-        .output()?;
-    Ok(())
+    ifconfig(device_name, &ipv6_args(device_name, ipv6_addr))
+}
+
+#[cfg(target_os = "freebsd")]
+fn ipv6_args(device_name: &str, ipv6_addr: Ipv6Addr) -> Vec<String> {
+    vec![
+        device_name.to_owned(),
+        "inet6".to_owned(),
+        ipv6_addr.to_string(),
+        "prefixlen".to_owned(),
+        "128".to_owned(),
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -54,18 +56,34 @@ pub fn set_ipv4_addr(
     destination: Option<IpAddr>,
     mtu: u16,
 ) -> io::Result<()> {
+    ifconfig(
+        device_name,
+        &ipv4_args(device_name, ipv4_addr, destination, mtu),
+    )
+}
+
+#[cfg(target_os = "freebsd")]
+fn ipv4_args(
+    device_name: &str,
+    ipv4_addr: Ipv4Addr,
+    destination: Option<IpAddr>,
+    mtu: u16,
+) -> Vec<String> {
     let destination = destination.unwrap_or(IpAddr::V4(ipv4_addr));
-    let output = Command::new("ifconfig")
-        .args([
-            device_name,
-            "inet",
-            &format!("{ipv4_addr}/32"),
-            &destination.to_string(),
-            "mtu",
-            &mtu.to_string(),
-            "up",
-        ])
-        .output()?;
+    vec![
+        device_name.to_owned(),
+        "inet".to_owned(),
+        format!("{ipv4_addr}/32"),
+        destination.to_string(),
+        "mtu".to_owned(),
+        mtu.to_string(),
+        "up".to_owned(),
+    ]
+}
+
+#[cfg(target_os = "freebsd")]
+fn ifconfig(device_name: &str, args: &[String]) -> io::Result<()> {
+    let output = Command::new("ifconfig").args(args).output()?;
     if output.status.success() {
         Ok(())
     } else {
@@ -73,5 +91,47 @@ pub fn set_ipv4_addr(
             "ifconfig {device_name} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )))
+    }
+}
+
+#[cfg(all(test, target_os = "freebsd"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ifconfig_arguments() {
+        assert_eq!(
+            ipv4_args("tun0", Ipv4Addr::new(10, 1, 0, 2), None, 1420),
+            [
+                "tun0",
+                "inet",
+                "10.1.0.2/32",
+                "10.1.0.2",
+                "mtu",
+                "1420",
+                "up"
+            ]
+        );
+        assert_eq!(
+            ipv4_args(
+                "tun1",
+                Ipv4Addr::new(10, 1, 0, 2),
+                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))),
+                1280
+            ),
+            [
+                "tun1",
+                "inet",
+                "10.1.0.2/32",
+                "10.1.0.1",
+                "mtu",
+                "1280",
+                "up"
+            ]
+        );
+        assert_eq!(
+            ipv6_args("tun0", "fd00::2".parse().unwrap()),
+            ["tun0", "inet6", "fd00::2", "prefixlen", "128"]
+        );
     }
 }
