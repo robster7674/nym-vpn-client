@@ -141,6 +141,7 @@ impl Firewall {
         }
 
         undo_changes_of_a_crashed_daemon(&state_file);
+        warn_if_forwarding();
 
         Ok(Firewall {
             pf_was_enabled: None,
@@ -173,7 +174,17 @@ impl Firewall {
             self.pf_was_enabled = Some(is_enabled()?);
         }
 
-        if !self.replaced_main_ruleset && !main_ruleset_references_anchor()? {
+        // Checked for every policy: an administrator may reload pf at any time, and a policy in
+        // an anchor that the main ruleset no longer evaluates would protect nothing.
+        let rules = pfctl(&["-s", "rules"])?;
+        if self.replaced_main_ruleset && !rules_are_only_ours(&rules) {
+            tracing::warn!(
+                "The pf ruleset was replaced since it was loaded, it is not ours anymore"
+            );
+            self.replaced_main_ruleset = false;
+            self.save_changes();
+        }
+        if !anchor_is_evaluated_first(&rules) {
             // A loaded ruleset is kept even while pf is disabled: it is the admin's, and
             // `restore_state` could only empty it again.
             if !main_ruleset_is_empty()? {
@@ -208,8 +219,16 @@ impl Firewall {
 
         // Every step runs even if one fails; the first error is returned.
         let empty = if replaced_main_ruleset {
-            // The main ruleset was empty before, so it is emptied again.
-            pfctl_load(&[], "")
+            // The main ruleset was empty before, so it is emptied again, unless an administrator
+            // has loaded one of their own since.
+            match pfctl(&["-s", "rules"]) {
+                Ok(rules) if rules_are_only_ours(&rules) => pfctl_load(&[], ""),
+                Ok(_) => {
+                    tracing::info!("The pf ruleset changed since it was loaded, keeping it");
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         } else {
             Ok(())
         };
@@ -225,6 +244,28 @@ impl Firewall {
         }
         Ok(())
     }
+}
+
+/// The policy filters forwarded traffic too, so a host that routes for others stops doing so
+/// while connected, and forwarded LAN traffic is blocked. This is logged, as it is easy to miss.
+fn warn_if_forwarding() {
+    for sysctl in ["net.inet.ip.forwarding", "net.inet6.ip6.forwarding"] {
+        let forwarding = Command::new("/sbin/sysctl")
+            .args(["-n", sysctl])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| sysctl_is_set(&String::from_utf8_lossy(&output.stdout)));
+        if forwarding {
+            tracing::warn!(
+                "{sysctl} is enabled: traffic this host forwards for others is blocked by the \
+                 VPN firewall unless it goes through the tunnel"
+            );
+        }
+    }
+}
+
+fn sysctl_is_set(value: &str) -> bool {
+    value.trim().parse::<u64>().is_ok_and(|value| value != 0)
 }
 
 fn remove_state_file(path: &Path) -> io::Result<()> {
@@ -422,7 +463,12 @@ fn parse_state(line: &str) -> Option<(SocketAddr, SocketAddr)> {
     Some((parse_state_address(local)?, parse_state_address(remote)?))
 }
 
+/// Parses `10.0.0.2:22`, `2001:db8::1[443]`, or a bare address for protocols without ports such
+/// as ESP or GRE, which then gets port 0.
 fn parse_state_address(field: &str) -> Option<SocketAddr> {
+    if let Ok(ip) = field.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 0));
+    }
     if let Some((ip, port)) = field.strip_suffix(']').and_then(|f| f.split_once('[')) {
         return Some(SocketAddr::new(ip.parse().ok()?, port.parse().ok()?));
     }
@@ -489,19 +535,18 @@ fn main_ruleset() -> String {
     format!("set skip on lo0\nscrub in all fragment reassemble\nanchor \"{ANCHOR_NAME}\"\n")
 }
 
-/// Whether the main ruleset evaluates the anchor.
-fn main_ruleset_references_anchor() -> Result<bool> {
-    Ok(rules_reference_anchor(&pfctl(&["-s", "rules"])?))
-}
-
-/// Whether `pfctl -s rules` output evaluates the anchor, as `anchor "nym" all`.
-fn rules_reference_anchor(rules: &str) -> bool {
-    let anchor = format!("anchor \"{ANCHOR_NAME}\"");
-    rules.lines().any(|line| {
-        let line = line.trim_start();
-        line.strip_prefix(&anchor)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    })
+/// Whether `pfctl -s rules` output evaluates the anchor for all traffic before any other filter
+/// rule, so that no rule of the main ruleset can pass traffic that the policy blocks.
+///
+/// Only scrub rules may come first: they normalise packets but do not pass or block them. An
+/// anchor restricted to some traffic, such as `anchor "nym" in on em0`, does not count.
+fn anchor_is_evaluated_first(rules: &str) -> bool {
+    let anchor = format!("anchor \"{ANCHOR_NAME}\" all");
+    rules
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("scrub "))
+        .is_some_and(|line| line == anchor)
 }
 
 fn is_enabled() -> Result<bool> {
@@ -1199,14 +1244,64 @@ all icmp 10.0.2.15:16901 -> 10.0.2.2:8       0:0
     }
 
     #[test]
-    fn finds_the_anchor_in_the_main_ruleset() {
-        assert!(rules_reference_anchor(
+    fn requires_the_anchor_as_the_first_filter_rule() {
+        assert!(anchor_is_evaluated_first(
             "scrub in all fragment reassemble\nanchor \"nym\" all\n"
         ));
-        assert!(rules_reference_anchor("  anchor \"nym\"\n"));
-        assert!(!rules_reference_anchor("anchor \"nymx\" all\n"));
-        assert!(!rules_reference_anchor("anchor \"other\" all\n"));
-        assert!(!rules_reference_anchor(""));
+        assert!(anchor_is_evaluated_first(
+            "\n  anchor \"nym\" all\npass in quick on em0 all\n"
+        ));
+        // After a rule that could pass traffic first.
+        assert!(!anchor_is_evaluated_first(
+            "pass out quick all\nanchor \"nym\" all\n"
+        ));
+        // Restricted to part of the traffic.
+        assert!(!anchor_is_evaluated_first("anchor \"nym\" in on em0 all\n"));
+        assert!(!anchor_is_evaluated_first("anchor \"nymx\" all\n"));
+        assert!(!anchor_is_evaluated_first("anchor \"other\" all\n"));
+        assert!(!anchor_is_evaluated_first(""));
+        assert!(!anchor_is_evaluated_first(
+            "scrub in all fragment reassemble\n"
+        ));
+    }
+
+    #[test]
+    fn reads_sysctl_flags() {
+        assert!(sysctl_is_set("1\n"));
+        assert!(!sysctl_is_set("0\n"));
+        assert!(!sysctl_is_set(""));
+        assert!(!sysctl_is_set("unknown oid"));
+    }
+
+    #[test]
+    fn parses_states_without_ports() {
+        assert_eq!(
+            parse_state("all esp 10.0.0.2 -> 192.0.2.1       NO_TRAFFIC:SINGLE"),
+            Some((
+                "10.0.0.2:0".parse().unwrap(),
+                "192.0.2.1:0".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            parse_state("all gre 2001:db8::2 -> 2001:db8::1       MULTIPLE:MULTIPLE"),
+            Some((
+                "[2001:db8::2]:0".parse().unwrap(),
+                "[2001:db8::1]:0".parse().unwrap()
+            ))
+        );
+        // A state without ports to a host that is not allowed is killed.
+        let policy = FirewallPolicy::Blocked {
+            allow_lan: false,
+            allowed_endpoints: vec![peer()],
+        };
+        let states = parse_states("all esp 10.0.0.2 -> 192.0.2.1       NO_TRAFFIC:SINGLE\n");
+        assert_eq!(
+            plan_state_kills(&policy, &states),
+            BTreeSet::from([StateKill::Pair(
+                "10.0.0.2".parse().unwrap(),
+                "192.0.2.1".parse().unwrap()
+            )])
+        );
     }
 
     #[test]
@@ -1452,6 +1547,46 @@ all icmp 10.0.2.15:16901 -> 10.0.2.2:8       0:0
             matches!(result, Err(Error::AnchorNotReferenced)),
             "{result:?}"
         );
+        let after = pfctl(&["-s", "rules"]).unwrap();
+        assert!(after.contains("port = discard"), "{after}");
+
+        // Put the machine back as it was.
+        drop(firewall);
+        pfctl_load(&[], "").unwrap();
+        if !was_enabled {
+            let _ = pfctl(&["-d"]);
+        }
+    }
+
+    /// When an administrator reloads pf while a policy is active, the next policy is refused
+    /// instead of being loaded into an anchor that nothing evaluates, and the administrator's
+    /// ruleset is kept when the policy is reset.
+    #[test]
+    #[ignore = "changes the pf configuration of the machine, requires root"]
+    fn notices_when_the_ruleset_is_replaced() {
+        let _lock = PF_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_enabled = is_enabled().unwrap();
+        pfctl_load(&[], "").unwrap();
+        let mut firewall = ResetOnDrop(Firewall::new().unwrap());
+        let policy = || FirewallPolicy::Blocked {
+            allow_lan: false,
+            allowed_endpoints: vec![peer()],
+        };
+        firewall.0.apply_policy(policy()).unwrap();
+        assert!(firewall.0.replaced_main_ruleset);
+
+        let marker = "block drop in quick proto tcp to port 9";
+        pfctl_load(&[], &format!("set skip on lo0\n{marker}\n")).unwrap();
+        let result = firewall.0.apply_policy(policy());
+        assert!(
+            matches!(result, Err(Error::AnchorNotReferenced)),
+            "{result:?}"
+        );
+        assert!(!firewall.0.replaced_main_ruleset);
+
+        firewall.0.reset_policy().unwrap();
         let after = pfctl(&["-s", "rules"]).unwrap();
         assert!(after.contains("port = discard"), "{after}");
 
