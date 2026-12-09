@@ -13,7 +13,11 @@ pub(crate) fn disable() -> io::Result<()> {
 
 /// Stops the kernel from writing core dumps of the daemon, which would hold the
 /// WireGuard private key and account tokens in plain text.
-#[cfg(target_os = "macos")]
+///
+/// On FreeBSD the kernel writes cores to the path in `kern.corefile` (by default
+/// `%N.core` in the working directory, so `/nym-vpnd.core` for the daemon), and a
+/// core limit of zero stops that.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(crate) fn disable() -> io::Result<()> {
     Ok(nix::sys::resource::setrlimit(
         nix::sys::resource::Resource::RLIMIT_CORE,
@@ -63,7 +67,7 @@ mod tests {
         assert!(!nix::sys::prctl::get_dumpable().unwrap());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     #[test]
     fn disable_sets_core_limit_to_zero() {
         super::disable().unwrap();

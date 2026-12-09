@@ -46,7 +46,7 @@ nym-vpn-proto = { workspace = true, features = ["conversions"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["process"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
 nix = { workspace = true, features = ["resource"] }
 
 [target.'cfg(windows)'.dependencies]
