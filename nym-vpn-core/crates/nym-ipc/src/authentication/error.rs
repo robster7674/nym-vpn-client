@@ -58,4 +58,8 @@ pub enum AuthenticationError {
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))]
     #[error("authorization denied")]
     AuthorizationDenied,
+
+    #[cfg(target_os = "linux")]
+    #[error("no polkit authentication agent available for the client's session")]
+    NoAuthenticationAgent,
 }
