@@ -34,8 +34,13 @@ class ShortenTest(unittest.TestCase):
         self.assertTrue(short.endswith("poll+0x10 (/opt/bin/nym-vpnd)"))
         self.assertIn("…", short)
 
-    def test_unbalanced_brackets_do_not_lose_the_rest(self):
+    def test_unpaired_brackets_do_not_swallow_the_end_of_the_line(self):
         self.assertTrue(shorten("a>b>" + "c" * LIMIT + "<d<e").startswith("a>b>ccc"))
+        line = "\t    64c1e42a3c66 std::operator<<" + "x" * LIMIT + "+0x10 (/usr/lib/libstdc++.so.6)"
+        self.assertEqual(shorten(line), line)
+        capped = shorten("\t    64c1e42a3c66 std::operator<<" + "x" * 2 * CAP + "+0x10 (/usr/lib/libstdc++.so.6)")
+        self.assertEqual(len(capped), CAP)
+        self.assertTrue(capped.endswith("+0x10 (/usr/lib/libstdc++.so.6)"))
 
 
 if __name__ == "__main__":

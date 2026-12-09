@@ -28,7 +28,9 @@ def shorten(text: str) -> str:
         if depth <= 1:
             out.append(ch)
         previous = ch
-    short = "".join(out)
+    # Brackets that do not pair up (an `operator<<`, a name perf cut short) would swallow the rest of the line: then
+    # only the cap applies.
+    short = "".join(out) if depth == 0 else text
     if len(short) > CAP:
         short = short[: CAP - _TAIL - 1] + "…" + short[-_TAIL:]
     return short
