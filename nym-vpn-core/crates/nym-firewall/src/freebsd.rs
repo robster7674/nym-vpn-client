@@ -106,8 +106,9 @@ impl Firewall {
         }
 
         if !self.replaced_main_ruleset && !main_ruleset_references_anchor()? {
-            let pf_enabled = self.pf_was_enabled == Some(true);
-            if pf_enabled && !main_ruleset_is_empty()? {
+            // A loaded ruleset is kept even while pf is disabled: it is the admin's, and
+            // `restore_state` could only empty it again.
+            if !main_ruleset_is_empty()? {
                 return Err(Error::AnchorNotReferenced);
             }
             tracing::info!(
@@ -263,18 +264,27 @@ fn main_ruleset() -> String {
 
 /// Whether the main ruleset evaluates the anchor.
 fn main_ruleset_references_anchor() -> Result<bool> {
-    let rules = pfctl(&["-s", "rules"])?;
-    Ok(rules.lines().any(|line| {
-        line.trim_start()
-            .starts_with(&format!("anchor \"{ANCHOR_NAME}\""))
-    }))
+    Ok(rules_reference_anchor(&pfctl(&["-s", "rules"])?))
+}
+
+/// Whether `pfctl -s rules` output evaluates the anchor, as `anchor "nym" all`.
+fn rules_reference_anchor(rules: &str) -> bool {
+    let anchor = format!("anchor \"{ANCHOR_NAME}\"");
+    rules.lines().any(|line| {
+        let line = line.trim_start();
+        line.strip_prefix(&anchor)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 fn is_enabled() -> Result<bool> {
-    let output = pfctl(&["-s", "info"])?;
-    Ok(output
-        .lines()
-        .any(|line| line.trim_start().starts_with("Status: Enabled")))
+    Ok(status_is_enabled(&pfctl(&["-s", "info"])?))
+}
+
+/// Whether `pfctl -s info` output reports pf as enabled.
+fn status_is_enabled(info: &str) -> bool {
+    info.lines()
+        .any(|line| line.trim_start().starts_with("Status: Enabled"))
 }
 
 fn enable() -> Result<()> {
@@ -727,6 +737,113 @@ mod tests {
             addr(physical),
             addr("192.168.1.20:22")
         ));
+    }
+
+    #[test]
+    fn parses_other_pf_state_forms() {
+        let parse = |line| parse_state(line).map(|(l, r)| (l.to_string(), r.to_string()));
+        // A state bound to an interface (`set state-policy if-bound`).
+        assert_eq!(
+            parse("vtnet0 tcp 10.0.0.5:22 <- 192.0.2.9:5000       ESTABLISHED:ESTABLISHED"),
+            Some(("10.0.0.5:22".into(), "192.0.2.9:5000".into()))
+        );
+        // ICMP states carry the ICMP id as the port.
+        assert_eq!(
+            parse("all icmp 10.0.0.5:51234 -> 1.1.1.1:51234       0:0"),
+            Some(("10.0.0.5:51234".into(), "1.1.1.1:51234".into()))
+        );
+        assert_eq!(
+            parse("all ipv6-icmp fe80::1[34] -> ff02::2[34]       NO_TRAFFIC:NO_TRAFFIC"),
+            Some(("[fe80::1]:34".into(), "[ff02::2]:34".into()))
+        );
+        assert_eq!(parse("ALTQ related functions disabled"), None);
+        assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn allowed_states_follow_endpoints_and_families() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let api = AllowedEndpoint::new(
+            Endpoint::new(Ipv4Addr::new(198, 51, 100, 10), 443, TransportProtocol::Tcp),
+            AllowedClients::All,
+        );
+        let connecting = FirewallPolicy::Connecting {
+            peer_endpoints: vec![],
+            tunnel: None,
+            allow_lan: true,
+            dns_config: AllowedDns::new(vec![], vec![]),
+            allowed_endpoints: vec![api],
+            allowed_entry_tunnel_traffic: AllowedTunnelTraffic::None,
+            allowed_exit_tunnel_traffic: AllowedTunnelTraffic::None,
+        };
+        let physical = addr("10.164.0.5:40000");
+        // An allowed endpoint is allowed only on its own port.
+        assert!(state_is_allowed(
+            &connecting,
+            physical,
+            addr("198.51.100.10:443")
+        ));
+        assert!(!state_is_allowed(
+            &connecting,
+            physical,
+            addr("198.51.100.10:80")
+        ));
+        // IPv6 LAN, link-local and loopback.
+        let v6 = addr("[2001:db8::5]:40000");
+        assert!(state_is_allowed(&connecting, v6, addr("[fd00::1]:22")));
+        assert!(state_is_allowed(&connecting, v6, addr("[fe80::1]:22")));
+        assert!(state_is_allowed(
+            &connecting,
+            addr("[::1]:53"),
+            addr("[::1]:40000")
+        ));
+        assert!(!state_is_allowed(
+            &connecting,
+            v6,
+            addr("[2001:db8::80]:443")
+        ));
+
+        // Both tunnels of a two-hop connection.
+        let meta = |name: &str, ip: [u8; 4]| TunnelMetadata {
+            interface: name.to_owned(),
+            ips: vec![IpAddr::V4(Ipv4Addr::from(ip))],
+            ipv4_gateway: None,
+            ipv6_gateway: None,
+        };
+        let two_hop = FirewallPolicy::Connected {
+            peer_endpoints: vec![peer()],
+            tunnel: TunnelInterface::Two {
+                entry: meta("tun0", [10, 0, 0, 2]),
+                exit: meta("tun1", [10, 1, 0, 2]),
+            },
+            allow_lan: false,
+            dns_config: AllowedDns::new(vec![], vec![]),
+        };
+        let remote = addr("192.0.2.80:443");
+        assert!(state_is_allowed(&two_hop, addr("10.0.0.2:40000"), remote));
+        assert!(state_is_allowed(&two_hop, addr("10.1.0.2:40000"), remote));
+        assert!(!state_is_allowed(&two_hop, physical, remote));
+    }
+
+    #[test]
+    fn finds_the_anchor_in_the_main_ruleset() {
+        assert!(rules_reference_anchor(
+            "scrub in all fragment reassemble\nanchor \"nym\" all\n"
+        ));
+        assert!(rules_reference_anchor("  anchor \"nym\"\n"));
+        assert!(!rules_reference_anchor("anchor \"nymx\" all\n"));
+        assert!(!rules_reference_anchor("anchor \"other\" all\n"));
+        assert!(!rules_reference_anchor(""));
+    }
+
+    #[test]
+    fn reads_the_pf_status() {
+        let enabled = "Status: Enabled for 0 days 00:12:01           Debug: Urgent\n\n\
+                       State Table                          Total             Rate\n";
+        let disabled = "Status: Disabled for 0 days 00:00:00         Debug: Urgent\n";
+        assert!(status_is_enabled(enabled));
+        assert!(!status_is_enabled(disabled));
+        assert!(!status_is_enabled(""));
     }
 
     #[test]
