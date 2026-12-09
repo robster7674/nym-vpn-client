@@ -39,6 +39,11 @@ func wgTurnOn(mtu int, cSettings *C.char, fd int, logSink LogSink, logContext Lo
 	}
 	settings := C.GoString(cSettings)
 
+	if err := prepareTunFd(fd); err != nil {
+		logger.Errorf("%s\n", err)
+		return ERROR_GENERAL_FAILURE
+	}
+
 	file := os.NewFile(uintptr(fd), "")
 	tunDevice, err := tun.CreateTUNFromFile(file, mtu)
 	if err != nil {
