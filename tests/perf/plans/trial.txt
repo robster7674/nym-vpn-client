@@ -5,6 +5,6 @@ nym-vpn-v2026.14.0 clean
 nym-vpn-v2026.15.3 clean
 nym-vpn-v2026.16.1 clean
 nym-vpn-v2026.17.0 clean
-origin/develop clean
-origin/develop plant-connect-sleep
-origin/develop plant-packet-alloc
+upstream/develop clean
+upstream/develop plant-connect-sleep
+upstream/develop plant-packet-alloc

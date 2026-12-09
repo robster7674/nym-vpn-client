@@ -1,4 +1,5 @@
-"""Entry points: `run` one build through the scenarios, `report` a week against the last, `self-test` the capture path."""
+"""Entry points: `run` one build through the scenarios, `report` a week against the last, `self-test` the capture path,
+`daemon-check` a build before there is an account to run it with."""
 import argparse
 import json
 import logging
@@ -10,10 +11,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import capture, offcpu, summary
+from . import capture, daemoncheck, offcpu, summary
 from .dumptriage import DEFAULT_URL, Client
 from .manifest import build_manifest
-from .scenarios import SCENARIOS, Config, run_scenarios
+from .scenarios import SCENARIOS, Config, Daemon, Run, run_scenarios
 
 log = logging.getLogger("perfrun")
 
@@ -262,6 +263,53 @@ def cmd_self_test(args) -> int:
     return 0
 
 
+def _read(path: Path) -> str | None:
+    return path.read_text(errors="replace") if path.exists() else None
+
+
+def cmd_daemon_check(args) -> int:
+    """A built nym-vpnd under the harness, without an account: started, recorded on and off CPU while nym-vpnc keeps
+    asking it for its info (it never connects), and stopped. Needs root."""
+    cfg = Config(bin_dir=args.bin_dir, out=args.out, callgraph=args.callgraph)
+    args.out.mkdir(parents=True, exist_ok=True)
+    daemon = Daemon(cfg)
+    result: dict = {}
+    try:
+        daemon.start()
+        run = Run(cfg, daemon, "daemon-check", 1)
+
+        def body():
+            end = time.monotonic() + args.seconds
+            while time.monotonic() < end:
+                daemon.vpnc("info", timeout=10)
+                time.sleep(0.2)
+
+        with run.oncpu(), run.offcpu():
+            run.measure(body)
+        result = run.finish()
+        exited = daemon.proc.poll()  # still up after the recordings were processed, or it died on the way
+        stopped = daemon.stop()
+        oncpu, offcpu_text = _read(run.dir / "oncpu.folded"), _read(run.dir / "offcpu.folded")
+        found = daemoncheck.problems(oncpu, offcpu_text, result["metrics"], exited, stopped)
+        if "processing_error" in result:
+            found.append(result["processing_error"])
+        result["oncpu"] = daemoncheck.folded_stats(oncpu or "")
+        result["offcpu"] = daemoncheck.folded_stats(offcpu_text or "")
+    except Exception as exc:  # nym-vpnd did not start or answer, or perf did not record
+        found = [str(exc)]
+    finally:
+        daemon.close()
+    result["problems"] = found
+    (args.out / "daemon-check.json").write_text(json.dumps(result, indent=2) + "\n")
+    for problem in found:
+        print(f"daemon check: {problem}", file=sys.stderr)
+    if not found:
+        on = result["oncpu"]
+        print(f"daemon check passed: {on['own']} of {on['total']} on-CPU samples in the daemon's own code, "
+              f"{on['unnamed_frames_pct']}% of frames unnamed; {result['offcpu']['total'] / 1000:.0f} ms of waits")
+    return 1 if found else 0
+
+
 def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(prog="perfrun", description=__doc__)
@@ -305,6 +353,13 @@ def main(argv=None) -> int:
     st.add_argument("--out", type=Path, required=True)
     st.add_argument("--callgraph", default="fp")
     st.set_defaults(fn=cmd_self_test)
+
+    dc = sub.add_parser("daemon-check", help="check that a built nym-vpnd starts and profiles, without an account (root)")
+    dc.add_argument("--bin-dir", type=Path, required=True, help="folder with nym-vpnd and nym-vpnc")
+    dc.add_argument("--out", type=Path, required=True)
+    dc.add_argument("--seconds", type=int, default=60)
+    dc.add_argument("--callgraph", default="fp")
+    dc.set_defaults(fn=cmd_daemon_check)
 
     args = p.parse_args(argv)
     if getattr(args, "label", "clean") not in ("clean", *(f"plant-{n}" for n in PLANTS)):

@@ -51,6 +51,7 @@ Everything needs root, for perf and for the tunnel.
 cd tests/perf
 sudo python3 -m perfrun self-test --out /tmp/perf-self-test        # perf capture, without nym-vpnd
 ./build.sh ../.. origin/develop /tmp/bin                           # profiling build of a ref
+sudo python3 -m perfrun daemon-check --bin-dir /tmp/bin --out /tmp/daemon-check   # the build's daemon, without an account
 sudo NYM_PERF_MNEMONIC=... python3 -m perfrun run --bin-dir /tmp/bin --out /tmp/results/develop --iperf-server <host>
 python3 -m perfrun report --current /tmp/results/develop --previous /tmp/results/last-week
 sudo ./run-plan.sh ../.. plans/smoke.txt /tmp/results              # several builds in a row
@@ -61,17 +62,23 @@ The build uses release settings (fat LTO, line-tables-only debug info, as shippe
 overrides so older refs build the same way, with the Rust version from that ref's `.env`, as its CI built it. Stacks are walked with frame pointers (`--callgraph fp`). Rust's
 prebuilt std has no frame pointers, so a few stacks through std are cut short; `--callgraph dwarf` avoids that at
 much larger recordings.
+A build takes over half an hour, so `build.sh` keeps the binaries per commit and plant (`NYM_PERF_BIN_CACHE`, default
+`~/.cache/nym-perf-bin`) and reuses them; a change to `build.sh`, to the plant's patch or to the Cargo and rustc settings
+in the environment builds again, and entries unused for 30 days are deleted.
 On-CPU samples use the `cpu-clock` timer: cloud VMs have no PMU for perf's default `cycles` event.
 
 ## Run plans
+
+The plans name `upstream/develop`: in a clone of the fork, add nymtech's repo as the `upstream` remote and fetch it
+first (the VM does that at every boot).
 
 A plan has one build per line: `<ref> <label> [perfrun run arguments]`. The label is `clean`, or `plant-<name>`.
 
 | Plan | Contents |
 |---|---|
 | `plans/smoke.txt` | One short pass over every scenario, to shake out problems before a long plan. Its results (and those of any custom plan) go to `adhoc/` in the bucket, so they are never a weekly baseline. |
-| `plans/weekly.txt` | `develop`, plus its two planted regressions. |
-| `plans/trial.txt` | The last five releases oldest first, then `develop` and its plants. Meant for a test account that only lasts a few days: one pass gives a release-to-release series without waiting for weeks. |
+| `plans/weekly.txt` | `upstream/develop`, plus its two planted regressions. |
+| `plans/trial.txt` | The last five releases oldest first, then `upstream/develop` and its plants. Meant for a test account that only lasts a few days: one pass gives a release-to-release series without waiting for weeks. |
 
 ## GCP
 
@@ -96,10 +103,13 @@ all labelled `purpose=nym-perf`:
 4. Copies the results to the bucket and deletes them from the VM's disk.
 5. Copies the boot's log to the bucket (`logs/`) and powers the VM off, whether the run succeeded or not.
 
-With `nym-perf-plan=prepare`, it runs the self-test and builds every line of `plans/trial.txt` without connecting, so
-everything is ready before a test account exists.
+With `nym-perf-plan=prepare`, it runs the self-test, builds every line of `plans/trial.txt` and runs `daemon-check` on
+each build, all without connecting, so problems show before a test account exists. The log says
+`built`/`BUILD FAILED` and `daemon check passed`/`DAEMON CHECK FAILED` per line. The release builds are reused by the
+next run; the `upstream/develop` ones only if upstream has not moved since.
 
-`develop` here is this fork's develop, which is kept in sync with upstream; release tags come from upstream.
+The plans build `upstream/develop` and upstream's release tags, which the VM fetches at every boot. Only the harness
+and the plants come from this fork's develop, which nothing keeps in sync with upstream.
 
 ## DumpTriage
 

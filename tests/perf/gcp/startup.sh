@@ -4,7 +4,8 @@
 # stay up afterwards.
 #
 # Metadata: nym-perf-repo (clone URL, default the robster7674 fork), nym-perf-bucket (gs://...), nym-perf-plan (a plans/ file name or a gs:// URL, default weekly.txt; "prepare"
-# checks perf and builds every line of plans/trial.txt without connecting, so no test account is needed yet),
+# checks perf, builds every line of plans/trial.txt and checks each build's daemon without connecting, so no test
+# account is needed yet, and the release builds are there for the first runs; develop's too if upstream has not moved),
 # nym-perf-iperf-instance (the iperf3 server VM in this zone, optional: started here, stopped at the end).
 # Secrets: nym-perf-mnemonic; optional nym-perf-iperf-password with nym-perf-iperf-public-key (throughput is skipped
 # without them), nym-perf-dumptriage-key (full scope: uploads and comparisons).
@@ -69,25 +70,44 @@ fi
 sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
 
 git -C $REPO fetch -q origin
-git -C $REPO fetch -q --tags upstream
+git -C $REPO fetch -q --tags upstream  # what the plans build: upstream/develop and the release tags
 git -C $REPO checkout -q --detach origin/develop  # the harness itself always runs from develop
 
 eval "$(grep -E '^RUST_VERSION=' $REPO/.env)"
 rustup toolchain install --profile minimal "$RUST_VERSION" && rustup default "$RUST_VERSION"
 command -v inferno-flamegraph >/dev/null || cargo install --locked inferno@0.12.8
+# The build cache, and the finished binaries per commit and plant, which a later boot reuses.
+export NYM_PERF_TARGET_DIR=$HOME_DIR/target NYM_PERF_BIN_CACHE=$HOME_DIR/bin-cache
 
 if [[ "$PLAN" == prepare ]]; then
   out=$HOME_DIR/results/prepare-$STAMP
   mkdir -p "$out"
   (cd $REPO/tests/perf && python3 -m perfrun self-test --out "$out/self-test") || echo "SELF-TEST FAILED"
+  daemon_check() {  # <build name> <folder suffix>
+    (cd $REPO/tests/perf && python3 -m perfrun daemon-check --bin-dir "$out/bin-$1" --out "$out/daemon-check-$1$2" < /dev/null)
+  }
+  oldest=""
   while read -r ref label _ || [[ -n "$ref" ]]; do
     [[ -z "$ref" || "$ref" == \#* ]] && continue
     plant=""
     [[ "$label" == plant-* ]] && plant=${label#plant-}
-    NYM_PERF_TARGET_DIR=$HOME_DIR/target $REPO/tests/perf/build.sh $REPO "$ref" "$out/bin-${ref//\//_}-$label" "$plant" \
-      < /dev/null && echo "built $ref $label" || echo "BUILD FAILED $ref $label"
+    name=${ref//\//_}-$label
+    if ! $REPO/tests/perf/build.sh $REPO "$ref" "$out/bin-$name" "$plant" < /dev/null; then
+      echo "BUILD FAILED $ref $label"
+      continue
+    fi
+    echo "built $ref $label"
+    # Each build under the harness as far as it goes without an account: the daemon starts, answers and profiles.
+    daemon_check "$name" "" && echo "daemon check passed $ref $label" || echo "DAEMON CHECK FAILED $ref $label"
+    oldest=${oldest:-$name}
   done < $REPO/tests/perf/plans/trial.txt
-  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*' "$out" "$BUCKET/prepare/$(basename "$out")" && rm -rf "$out"
+  # A plan's second pass starts its oldest release on what the newest daemon left on disk: try that here too.
+  if [[ -n "$oldest" ]]; then
+    daemon_check "$oldest" -after-newest && echo "daemon check passed $oldest after the newest" \
+      || echo "DAEMON CHECK FAILED $oldest after the newest"
+  fi
+  # Not the binaries (the cache has them) nor the daemon checks' recordings: their folded stacks and results are enough.
+  gcloud storage rsync -r -x '(^|.*/)bin-[^/]*/.*|(^|.*/)daemon-check-.*\.data$' "$out" "$BUCKET/prepare/$(basename "$out")" && rm -rf "$out"
   exit 0
 fi
 
@@ -176,7 +196,7 @@ done < <(gcloud storage ls "$BUCKET/results/" 2>/dev/null | sort -r || true)
 
 status=0
 mkdir -p "$results"
-NYM_PERF_SECRETS=$SECRETS NYM_PERF_PREVIOUS=$previous NYM_PERF_TARGET_DIR=$HOME_DIR/target \
+NYM_PERF_SECRETS=$SECRETS NYM_PERF_PREVIOUS=$previous \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
 cp "$LOG" "$results/" || true
 # The bucket keeps the results; the VM's disk keeps only the build cache.
