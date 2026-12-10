@@ -11,7 +11,9 @@
 # nym_vpnd_args="-v"       # optional, flags for nym-vpnd, default "-v"
 # nym_vpnd_flags=""        # optional, flags for daemon(8), which supervises nym-vpnd
 #
-# The log goes to syslog (/var/log/messages) under the tag nym-vpnd.
+# The daemon logs to /var/log/nym-vpnd/nym-vpnd.log. Only what it writes to stdout and stderr
+# before its log file is set up, such as startup errors and panics, goes to syslog
+# (/var/log/messages) under the tag nym-vpnd. daemon(8) restarts it 2 s after it exits.
 # The daemon is controlled with nym-vpnc. Users in the "nym-vpn" group are allowed to
 # control it, so add yours with: pw groupmod nym-vpn -m <user>
 

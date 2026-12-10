@@ -1001,7 +1001,10 @@ mod tests {
             let log = dir.path().join("log");
             std::fs::write(
                 &path,
-                format!("#!/bin/sh\necho \"$*\" >> {}\n{body}\n", log.display()),
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n{body}\n",
+                    log.display()
+                ),
             )
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1366,8 +1369,14 @@ esac"#,
             rules.contains("pass quick on tun1 proto udp to 10.1.0.1 port 51821"),
             "{rules}"
         );
-        assert!(rules.contains("pass quick on tun2 keep state"), "{rules}");
-        assert!(rules.contains("inet from any to 192.168.0.0/16"), "{rules}");
+        assert!(
+            rules.contains("pass quick on tun2 flags S/SA keep state"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("pass out quick from any to 192.168.0.0/16 keep state"),
+            "{rules}"
+        );
 
         let rules = generate_rules(&FirewallPolicy::Connected {
             peer_endpoints: vec![peer()],
@@ -1375,8 +1384,14 @@ esac"#,
             allow_lan: true,
             dns_config: AllowedDns::new(vec![], vec![]),
         });
-        assert!(rules.contains("pass quick on tun1 keep state"), "{rules}");
-        assert!(rules.contains("pass quick on tun2 keep state"), "{rules}");
+        assert!(
+            rules.contains("pass quick on tun1 flags S/SA keep state"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("pass quick on tun2 flags S/SA keep state"),
+            "{rules}"
+        );
     }
 
     fn tunnel() -> TunnelInterface {

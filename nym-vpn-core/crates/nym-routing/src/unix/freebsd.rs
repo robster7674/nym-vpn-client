@@ -759,7 +759,10 @@ mod tests {
             let log = dir.path().join("log");
             std::fs::write(
                 &path,
-                format!("#!/bin/sh\necho \"$*\" >> {}\n{body}\n", log.display()),
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n{body}\n",
+                    log.display()
+                ),
             )
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
