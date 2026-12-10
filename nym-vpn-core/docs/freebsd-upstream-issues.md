@@ -115,6 +115,13 @@ platform. Fix (c11457ce6).
 and `nym-socks5-proxy/src/proxy.rs:303-305` log a failed accept and retry at once. With EMFILE this busy-loops a CPU
 core and floods the log. Fix (d4009fa13): a 100 ms pause after a failed accept.
 
+### 9. A rebuilt libwg.a is ignored by cargo (low)
+
+`nym-wg-go/build.rs` links libwg statically on Linux, macOS, iOS and FreeBSD, which bundles the archive into the
+crate's rlib, but it tells cargo nothing about the archive. A rebuilt `build/lib/<target>/libwg.a` is therefore not
+picked up until something in nym-wg-go itself changes, and the binaries silently keep the old Go code. On the branch
+this hid a libwg fix from a test run. Fix (5c0f001b9): `rerun-if-changed` on the archive.
+
 ## Affect other platforms, not fixed
 
 - **The polkit tests assume a non-root user (Linux).** `install_polkit_policy_errors_when_no_dir_writable` and
@@ -157,10 +164,20 @@ core and floods the log. Fix (d4009fa13): a 100 ms pause after a failed accept.
   (3a1adab70).
 - **Mixnet mode carried no IPv6.** The tun crate opened the device without `TUNSIFHEAD`, which on FreeBSD means IPv4
   only. The port vendors the crate with a patch that sets the mode explicitly, on for the mixnet device (927531286).
+  The first version of that patch wrote the ethertype into the 4-byte header instead of the address family, so tun(4)
+  rejected every outgoing mixnet packet with EAFNOSUPPORT; the root test on a real tun device found it (3dbe175be).
   This also clears a mode that ppp(8), OpenVPN or wireguard-go left set on a reused `tunN`, which misframed every
   mixnet packet (first fixed in b2816205d).
 - **IPv6 tunnel addresses went through duplicate address detection.** That left them tentative for about a second.
   Now DAD and link-local addresses are turned off on the tunnel (b2816205d).
+- **Disconnecting a WireGuard tunnel hung for good.** wireguard-go destroys the tun interface when it stops
+  (`NativeTun.Close` calls `tunDestroy`), and FreeBSD's `tun_destroy` sleeps until every descriptor of the device is
+  closed. `connected_tunnel` stopped wireguard-go while it still held its own descriptor of each tun device (to return
+  them in the Tombstone), so `wgTurnOff` never returned: the kernel stack shows `tun_destroy` in `cv_wait_sig`. This is
+  most likely the `Disconnecting` hang of the first test run. On FreeBSD the daemon now closes its descriptors before
+  the stop and returns no devices (5c0f001b9). A caller that passes a blocking fd hung the same way, because its reader
+  stayed inside `read(2)` and so kept the device open; libwg now makes the fd non-blocking before handing it over
+  (5c0f001b9). Two root tests run a real WireGuard peer in a vnet jail and stop the tunnels.
 - **Earlier rounds** fixed crash recovery of pf and resolvconf, PPPoE uplinks on `tunN`, IPv6 link-local gateways
   without a zone, failed route batches, and per-state pf kills. See `freebsd-port-handoff.md`.
 
@@ -175,6 +192,12 @@ core and floods the log. Fix (d4009fa13): a 100 ms pause after a failed accept.
 - **wireguard-go (amneziawg) `CreateTUNFromFile` on FreeBSD:** it turns `TUNSIFHEAD` on. When a later step fails, the
   device stays in that mode. The port closes the fd on that path; clearing the mode, or destroying the device, would be
   cleaner.
+- **wireguard-go (amneziawg) `NativeTun.Close` on FreeBSD** destroys the interface even when the device came from
+  `CreateTUNFromFile`, i.e. when the caller owns it. The destroy waits for every other descriptor of the tun, so a
+  caller that keeps one hangs in `Close`. On Linux and macOS a device from a file is only closed. Not destroying a
+  device it did not create would match those platforms. Also, `Close` wakes its routing-socket reader with
+  `shutdown(2)`, which FreeBSD refuses with ENOTCONN on a raw socket; the reader only returns at the next routing
+  message. The data-path tests did not hang on it, because the destroy itself produces such messages.
 
 ## FreeBSD design limits, documented, not fixed
 
@@ -193,4 +216,6 @@ core and floods the log. Fix (d4009fa13): a 100 ms pause after a failed accept.
 - **A restarted daemon leaves the host unblocked.** After a crash, the restarted daemon flushes the anchor, so the
   host is unblocked until it connects again. This is the same as on Linux.
 - **A failed connect can leave a tun device behind.** It is reused or destroyed on the next connect.
-- **The rc.d script restarts the daemon without a limit** (`daemon -R 2`). Its comment about syslog is misleading.
+- **The rc.d script restarts the daemon without a limit** (`daemon -R 2`), two seconds after every exit. The daemon
+  logs to `/var/log/nym-vpnd/nym-vpnd.log`; only output before its logger starts reaches syslog. The script's comment
+  now says so (3dbe175be).
