@@ -44,6 +44,7 @@ use super::{
 const ANCHOR_NAME: &str = "nym";
 const PFCTL: &str = "/sbin/pfctl";
 const KLDLOAD: &str = "/sbin/kldload";
+const SYSCTL: &str = "/sbin/sysctl";
 /// Records what has to be undone outside the anchor. `/var/run` is emptied at boot, when pf
 /// starts from its configuration again anyway.
 const STATE_FILE: &str = "/var/run/nym-vpnd.pf";
@@ -250,7 +251,7 @@ impl Firewall {
 /// while connected, and forwarded LAN traffic is blocked. This is logged, as it is easy to miss.
 fn warn_if_forwarding() {
     for sysctl in ["net.inet.ip.forwarding", "net.inet6.ip6.forwarding"] {
-        let forwarding = Command::new("/sbin/sysctl")
+        let forwarding = Command::new(binary(SYSCTL))
             .args(["-n", sysctl])
             .stderr(Stdio::null())
             .output()
@@ -577,8 +578,26 @@ fn disable() -> Result<()> {
     }
 }
 
+/// The path of a system tool. Tests can replace pfctl(8) and sysctl(8) with fakes, to reach the
+/// paths where they fail.
+#[cfg(not(test))]
+fn binary(path: &'static str) -> PathBuf {
+    PathBuf::from(path)
+}
+
+#[cfg(test)]
+fn binary(path: &'static str) -> PathBuf {
+    tests::FAKE_BINARIES.with(|fakes| {
+        fakes
+            .borrow()
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(path))
+    })
+}
+
 fn pfctl(args: &[&str]) -> Result<String> {
-    let output = Command::new(PFCTL)
+    let output = Command::new(binary(PFCTL))
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -590,7 +609,7 @@ fn pfctl(args: &[&str]) -> Result<String> {
 fn pfctl_load(args: &[&str], rules: &str) -> Result<()> {
     use std::io::Write;
 
-    let mut child = Command::new(PFCTL)
+    let mut child = Command::new(binary(PFCTL))
         .args(args)
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -928,7 +947,357 @@ fn allow_ndp(rules: &mut String) {
 mod tests {
     use super::*;
     use crate::net::{AllowedClients, AllowedDns, TunnelMetadata};
-    use std::net::IpAddr;
+    use std::{cell::RefCell, collections::HashMap, net::IpAddr};
+
+    thread_local! {
+        /// System tools replaced by fakes, for the test running on this thread.
+        pub(super) static FAKE_BINARIES: RefCell<HashMap<&'static str, PathBuf>> =
+            RefCell::default();
+    }
+
+    /// A fake system tool: a shell script that logs its arguments and then runs `body`.
+    struct Fake {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fake {
+        /// Replaces `tool` for this thread with a script running `body`.
+        fn new(tool: &'static str, body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tool");
+            let log = dir.path().join("log");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"$*\" >> {}\n{body}\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            FAKE_BINARIES.with(|fakes| fakes.borrow_mut().insert(tool, path));
+            Fake { dir }
+        }
+
+        /// The calls so far, one line of arguments each.
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn state_file(&self) -> PathBuf {
+            self.dir.path().join("state")
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            FAKE_BINARIES.with(|fakes| fakes.borrow_mut().clear());
+        }
+    }
+
+    /// A pfctl that answers like one with pf disabled, no rules and one DNS state, and fails
+    /// the calls that `fail` matches (a `case` pattern on all its arguments) with `error`.
+    fn fake_pfctl(fail: &str, error: &str) -> Fake {
+        Fake::new(
+            PFCTL,
+            &format!(
+                r#"[ -t 0 ] || cat > /dev/null
+case "$*" in
+  {fail}) echo "{error}" >&2; exit 1 ;;
+  "-s info") echo "Status: Disabled for 0 days 00:00:00" ;;
+  "-s states -vv") printf 'all udp 10.0.0.9:5000 -> 192.0.2.1:53       MULTIPLE:SINGLE\n   id: 0100000000000001 creatorid: 2c4bc56d\n' ;;
+esac"#
+            ),
+        )
+    }
+
+    fn blocked() -> FirewallPolicy {
+        FirewallPolicy::Blocked {
+            allow_lan: false,
+            allowed_endpoints: vec![peer()],
+        }
+    }
+
+    fn firewall_for(fake: &Fake) -> Firewall {
+        Firewall::with_state_file(fake.state_file()).unwrap()
+    }
+
+    #[test]
+    fn applies_a_policy_through_pfctl() {
+        let fake = fake_pfctl("never", "");
+        let mut firewall = firewall_for(&fake);
+        firewall.apply_policy(blocked()).unwrap();
+        assert!(firewall.replaced_main_ruleset);
+        assert_eq!(
+            std::fs::read_to_string(fake.state_file()).unwrap(),
+            "replaced_main_ruleset=1\nenabled_pf=1\n"
+        );
+        firewall.reset_policy().unwrap();
+        assert!(!fake.state_file().exists());
+        assert_eq!(
+            fake.calls(),
+            [
+                "-a nym -s rules",
+                "-s info",
+                "-s rules",
+                "-s rules",
+                "-s nat",
+                "-f -",
+                "-a nym -f -",
+                "-e",
+                "-s states -vv",
+                // The DNS state is not allowed by the policy.
+                "-k 10.0.0.9 -k 192.0.2.1",
+                "-k 192.0.2.1 -k 10.0.0.9",
+                "-a nym -F all",
+                "-s rules",
+                "-f -",
+                "-d",
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_failures_to_start_pfctl() {
+        let fake = Fake::new(PFCTL, "");
+        let state_file = fake.state_file();
+        FAKE_BINARIES.with(|fakes| {
+            fakes
+                .borrow_mut()
+                .insert(PFCTL, PathBuf::from("/nonexistent/pfctl"))
+        });
+        let mut firewall = Firewall::with_state_file(state_file).unwrap();
+        assert!(matches!(
+            firewall.apply_policy(blocked()),
+            Err(Error::Spawn(_))
+        ));
+        assert!(matches!(pfctl_load(&[], ""), Err(Error::Spawn(_))));
+        drop(fake);
+    }
+
+    #[test]
+    fn reports_pfctl_errors() {
+        let fake = fake_pfctl("'-s info'", "pfctl: /dev/pf: Permission denied");
+        let mut firewall = firewall_for(&fake);
+        let error = firewall.apply_policy(blocked()).unwrap_err();
+        assert!(
+            matches!(&error, Error::Pfctl(message) if message.contains("Permission denied")),
+            "{error:?}"
+        );
+
+        // A ruleset that pfctl cannot load.
+        let fake = fake_pfctl("'-a nym -f -'", "stdin:3: syntax error");
+        let mut firewall = firewall_for(&fake);
+        assert!(matches!(
+            firewall.apply_policy(blocked()),
+            Err(Error::Pfctl(_))
+        ));
+        // pfctl that exits without reading its input.
+        let fake = Fake::new(PFCTL, "exit 1");
+        assert!(pfctl_load(&[], &"pass all\n".repeat(200_000)).is_err());
+        drop(fake);
+    }
+
+    #[test]
+    fn tolerates_pf_already_being_on_or_off() {
+        let fake = fake_pfctl("-e|-d", "pfctl: pf already enabled, pf not enabled");
+        assert!(enable().is_ok());
+        assert!(disable().is_ok());
+        drop(fake);
+        let fake = fake_pfctl("-e|-d", "pfctl: DIOCSTART: Operation not permitted");
+        assert!(matches!(enable(), Err(Error::Pfctl(_))));
+        assert!(matches!(disable(), Err(Error::Pfctl(_))));
+        drop(fake);
+    }
+
+    #[test]
+    fn carries_on_when_states_cannot_be_listed_or_killed() {
+        let fake = fake_pfctl("'-s states -vv'", "pfctl: DIOCGETSTATES failed");
+        kill_disallowed_states(&blocked());
+        assert_eq!(fake.calls(), ["-s states -vv"]);
+        drop(fake);
+
+        let fake = fake_pfctl("-k*", "pfctl: DIOCKILLSTATES failed");
+        kill_disallowed_states(&blocked());
+        assert_eq!(fake.calls(), ["-s states -vv", "-k 10.0.0.9 -k 192.0.2.1"]);
+    }
+
+    #[test]
+    fn startup_carries_on_when_the_anchor_cannot_be_flushed() {
+        let fake = Fake::new(
+            PFCTL,
+            r#"case "$*" in
+  "-a nym -s rules") echo 'block drop quick all' ;;
+  "-a nym -F all") echo "pfctl: busy" >&2; exit 1 ;;
+esac"#,
+        );
+        firewall_for(&fake);
+        assert_eq!(fake.calls(), ["-a nym -s rules", "-a nym -F all"]);
+        drop(fake);
+
+        let fake = fake_pfctl(
+            "'-a nym -s rules'",
+            "pfctl: /dev/pf: No such file or directory",
+        );
+        firewall_for(&fake);
+        assert_eq!(fake.calls(), ["-a nym -s rules"]);
+    }
+
+    #[test]
+    fn a_ruleset_replaced_by_an_admin_is_not_ours_anymore() {
+        let fake = Fake::new(
+            PFCTL,
+            r#"case "$*" in
+  "-s rules") echo 'pass all' ;;
+esac"#,
+        );
+        let mut firewall = firewall_for(&fake);
+        firewall.pf_was_enabled = Some(true);
+        firewall.replaced_main_ruleset = true;
+        assert!(matches!(
+            firewall.apply_policy(blocked()),
+            Err(Error::AnchorNotReferenced)
+        ));
+        assert!(!firewall.replaced_main_ruleset);
+        // The admin's ruleset is kept when the policy is reset.
+        firewall.replaced_main_ruleset = true;
+        firewall.reset_policy().unwrap();
+        assert!(
+            !fake.calls().contains(&"-f -".to_owned()),
+            "{:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn restore_keeps_the_state_file_when_it_fails() {
+        let fake = fake_pfctl("'-s rules'", "pfctl: busy");
+        let mut firewall = firewall_for(&fake);
+        firewall.pf_was_enabled = Some(true);
+        firewall.replaced_main_ruleset = true;
+        firewall.save_changes();
+        assert!(matches!(firewall.reset_policy(), Err(Error::Pfctl(_))));
+        assert!(fake.state_file().exists());
+        drop(fake);
+
+        let fake = fake_pfctl("-d", "pfctl: DIOCSTOP: Operation not permitted");
+        let mut firewall = firewall_for(&fake);
+        firewall.pf_was_enabled = Some(false);
+        firewall.save_changes();
+        assert!(matches!(firewall.reset_policy(), Err(Error::Pfctl(_))));
+        assert!(fake.state_file().exists());
+    }
+
+    #[test]
+    fn a_state_file_that_cannot_be_written_is_logged() {
+        let fake = fake_pfctl("never", "");
+        let mut firewall =
+            Firewall::with_state_file(fake.dir.path().join("missing/state")).unwrap();
+        firewall.apply_policy(blocked()).unwrap();
+        firewall.reset_policy().unwrap();
+    }
+
+    #[test]
+    fn undoes_a_crashed_daemon_only_as_far_as_pfctl_allows() {
+        // The state file cannot be read: it is a directory.
+        let fake = fake_pfctl("never", "");
+        std::fs::create_dir(fake.state_file()).unwrap();
+        undo_changes_of_a_crashed_daemon(&fake.state_file());
+        assert!(fake.calls().is_empty());
+        drop(fake);
+
+        // The ruleset cannot be read, so pf is left as it is.
+        let fake = fake_pfctl("'-s rules'", "pfctl: busy");
+        std::fs::write(fake.state_file(), "replaced_main_ruleset=1\nenabled_pf=1\n").unwrap();
+        undo_changes_of_a_crashed_daemon(&fake.state_file());
+        assert_eq!(fake.calls(), ["-s rules"]);
+        assert!(!fake.state_file().exists());
+        drop(fake);
+
+        // Emptying the ruleset and disabling pf fail, which is logged.
+        let fake = fake_pfctl("'-f -'|-d", "pfctl: busy");
+        std::fs::write(fake.state_file(), "replaced_main_ruleset=1\nenabled_pf=1\n").unwrap();
+        undo_changes_of_a_crashed_daemon(&fake.state_file());
+        assert_eq!(fake.calls(), ["-s rules", "-f -", "-d"]);
+    }
+
+    #[test]
+    fn warns_about_forwarding() {
+        let sysctl = Fake::new(SYSCTL, "echo 1");
+        warn_if_forwarding();
+        assert_eq!(
+            sysctl.calls(),
+            ["-n net.inet.ip.forwarding", "-n net.inet6.ip6.forwarding"]
+        );
+    }
+
+    #[test]
+    fn from_args_starts_from_no_policy() {
+        let fake = fake_pfctl("never", "");
+        let firewall = Firewall::from_args(FirewallArguments {
+            initial_state: crate::InitialFirewallState::None,
+            allow_lan: false,
+        })
+        .unwrap();
+        assert_eq!(firewall.pf_was_enabled, None);
+        assert_eq!(firewall.state_file, Path::new(STATE_FILE));
+        drop(fake);
+    }
+
+    #[test]
+    fn rules_for_two_tunnels_and_the_lan() {
+        let entry = TunnelMetadata {
+            interface: "tun1".to_owned(),
+            ips: vec![IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))],
+            ipv4_gateway: None,
+            ipv6_gateway: None,
+        };
+        let exit = TunnelMetadata {
+            interface: "tun2".to_owned(),
+            ips: vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2))],
+            ipv4_gateway: None,
+            ipv6_gateway: None,
+        };
+        let endpoint =
+            |port| Endpoint::new(Ipv4Addr::new(10, 1, 0, 1), port, TransportProtocol::Udp);
+        let rules = generate_rules(&FirewallPolicy::Connecting {
+            peer_endpoints: vec![peer()],
+            tunnel: Some(TunnelInterface::Two {
+                entry: entry.clone(),
+                exit: exit.clone(),
+            }),
+            allow_lan: true,
+            dns_config: AllowedDns::new(vec![], vec![]),
+            allowed_endpoints: vec![],
+            allowed_entry_tunnel_traffic: AllowedTunnelTraffic::Two(
+                endpoint(51820),
+                endpoint(51821),
+            ),
+            allowed_exit_tunnel_traffic: AllowedTunnelTraffic::All,
+        });
+        assert!(
+            rules.contains("pass quick on tun1 proto udp to 10.1.0.1 port 51820"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("pass quick on tun1 proto udp to 10.1.0.1 port 51821"),
+            "{rules}"
+        );
+        assert!(rules.contains("pass quick on tun2 keep state"), "{rules}");
+        assert!(rules.contains("inet from any to 192.168.0.0/16"), "{rules}");
+
+        let rules = generate_rules(&FirewallPolicy::Connected {
+            peer_endpoints: vec![peer()],
+            tunnel: TunnelInterface::Two { entry, exit },
+            allow_lan: true,
+            dns_config: AllowedDns::new(vec![], vec![]),
+        });
+        assert!(rules.contains("pass quick on tun1 keep state"), "{rules}");
+        assert!(rules.contains("pass quick on tun2 keep state"), "{rules}");
+    }
 
     fn tunnel() -> TunnelInterface {
         TunnelInterface::One(TunnelMetadata {

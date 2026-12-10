@@ -305,6 +305,27 @@ mod tests {
         );
     }
 
+    /// A query this server does not know is logged, the client is answered all the same.
+    #[tokio::test]
+    async fn a_client_with_an_unknown_query_is_answered() {
+        use tokio::io::AsyncWriteExt;
+
+        let (tx, _shutdown, stream) = layer();
+        tokio::pin!(stream);
+        let (server, mut client) = connection();
+        tx.send(Ok(server)).unwrap();
+        client.write_u8(0xff).await.unwrap();
+
+        let accepted = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the server waited for the query timeout");
+        assert!(matches!(accepted, Some(Ok(_))));
+        assert_eq!(
+            AuthenticaticationResult::recv(&mut client).await,
+            AuthenticaticationResult::Accepted
+        );
+    }
+
     #[tokio::test]
     async fn accept_errors_do_not_end_the_server() {
         let (tx, _shutdown, stream) = layer();

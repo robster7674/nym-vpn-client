@@ -433,7 +433,7 @@ async fn existing_route_is_identical(
         family_flag(prefix.is_ipv4()).to_owned(),
     ];
     push_destination(&mut args, prefix);
-    match Command::new(ROUTE_BINARY)
+    match Command::new(binary(ROUTE_BINARY))
         .args(&args)
         .stdin(Stdio::null())
         .output()
@@ -512,8 +512,26 @@ fn push_destination(args: &mut Vec<String>, prefix: &IpNetwork) {
     }
 }
 
+/// The path of a system tool. Tests can replace route(8) and netstat(1) with fakes, to reach the
+/// paths where they fail.
+#[cfg(not(test))]
+fn binary(path: &'static str) -> std::path::PathBuf {
+    std::path::PathBuf::from(path)
+}
+
+#[cfg(test)]
+fn binary(path: &'static str) -> std::path::PathBuf {
+    tests::FAKE_BINARIES.with(|fakes| {
+        fakes
+            .borrow()
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| std::path::PathBuf::from(path))
+    })
+}
+
 async fn run_route(args: &[String]) -> Result<(), Error> {
-    let output = Command::new(ROUTE_BINARY)
+    let output = Command::new(binary(ROUTE_BINARY))
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -557,7 +575,7 @@ async fn default_routes(family: AddressFamily) -> Vec<DefaultRoute> {
         AddressFamily::Ipv4 => "inet",
         AddressFamily::Ipv6 => "inet6",
     };
-    let output = match Command::new(NETSTAT_BINARY)
+    let output = match Command::new(binary(NETSTAT_BINARY))
         .args(["-rn", "-f", family])
         .stdin(Stdio::null())
         .output()
@@ -718,6 +736,259 @@ fn interface_index(name: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, collections::HashMap, path::PathBuf};
+
+    thread_local! {
+        /// System tools replaced by fakes, for the test running on this thread. The tests that
+        /// use them run on a current-thread runtime, so every task sees the same fakes.
+        pub(super) static FAKE_BINARIES: RefCell<HashMap<&'static str, PathBuf>> =
+            RefCell::default();
+    }
+
+    /// A fake system tool: a shell script that logs its arguments and then runs `body`.
+    struct Fake {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fake {
+        fn new(tool: &'static str, body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tool");
+            let log = dir.path().join("log");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"$*\" >> {}\n{body}\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            FAKE_BINARIES.with(|fakes| fakes.borrow_mut().insert(tool, path));
+            Fake { dir }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            FAKE_BINARIES.with(|fakes| fakes.borrow_mut().clear());
+        }
+    }
+
+    fn manager() -> RouteManagerImpl {
+        RouteManagerImpl {
+            required: HashSet::new(),
+            installed: Vec::new(),
+            listeners: Vec::new(),
+            default_routes: (None, None),
+        }
+    }
+
+    fn via_tun9(network: &str) -> RequiredRoute {
+        RequiredRoute::new(
+            network.parse().unwrap(),
+            crate::Node::new("10.9.0.1".parse().unwrap(), "tun9".to_owned()),
+        )
+    }
+
+    const ROUTE_GET_TUN9: &str = r#"echo '   route to: 198.51.100.0
+destination: 198.51.100.0
+       mask: 255.255.255.0
+    gateway: 10.9.0.1
+  interface: tun9'"#;
+
+    #[tokio::test]
+    async fn a_route_that_cannot_be_added_or_looked_up_is_an_error() {
+        let route = Fake::new(
+            ROUTE_BINARY,
+            r#"echo "route: writing to routing socket: File exists" >&2; exit 1"#,
+        );
+        let mut manager = manager();
+        let error = manager
+            .add_routes(HashSet::from([via_tun9("198.51.100.0/24")]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Route(message) if message.contains("File exists")),
+            "{error:?}"
+        );
+        assert_eq!(
+            route.calls(),
+            [
+                "-n add -inet -net 198.51.100.0/24 10.9.0.1 -ifp tun9",
+                "-n get -inet -net 198.51.100.0/24",
+            ]
+        );
+        assert!(manager.required.is_empty());
+        assert!(manager.installed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_identical_route_is_taken_over_unless_it_cannot_be_changed() {
+        let route = Fake::new(
+            ROUTE_BINARY,
+            &format!(
+                r#"case "$2" in
+  add) exit 1 ;;
+  get) {ROUTE_GET_TUN9} ;;
+esac"#
+            ),
+        );
+        let mut manager = manager();
+        manager
+            .add_routes(HashSet::from([via_tun9("198.51.100.0/24")]))
+            .await
+            .unwrap();
+        assert_eq!(manager.installed.len(), 1);
+        assert_eq!(
+            route.calls()[2],
+            "-n change -inet -net 198.51.100.0/24 10.9.0.1 -ifp tun9"
+        );
+        drop(route);
+
+        let _route = Fake::new(
+            ROUTE_BINARY,
+            &format!(
+                r#"case "$2" in
+  add|change) echo "route: not in table" >&2; exit 1 ;;
+  get) {ROUTE_GET_TUN9} ;;
+esac"#
+            ),
+        );
+        let mut manager = self::manager();
+        let error = manager
+            .add_routes(HashSet::from([via_tun9("198.51.100.0/24")]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Route(_)), "{error:?}");
+        assert!(manager.installed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_is_undone_even_if_deleting_fails() {
+        // Adding 203.0.113.0/24 fails, deleting anything fails.
+        let route = Fake::new(
+            ROUTE_BINARY,
+            r#"case "$*" in
+  *203.0.113.0/24*|*delete*) exit 1 ;;
+esac"#,
+        );
+        let mut manager = manager();
+        manager
+            .add_routes(HashSet::from([via_tun9("198.51.100.0/24")]))
+            .await
+            .unwrap();
+        let batch = HashSet::from([via_tun9("192.0.2.0/24"), via_tun9("203.0.113.0/24")]);
+        manager.add_routes(batch).await.unwrap_err();
+        assert_eq!(manager.installed.len(), 1);
+        assert_eq!(
+            manager.required,
+            HashSet::from([via_tun9("198.51.100.0/24")])
+        );
+
+        manager.remove_installed().await;
+        assert!(manager.installed.is_empty());
+        assert!(
+            route
+                .calls()
+                .contains(&"-n delete -inet -net 198.51.100.0/24".to_owned()),
+            "{:?}",
+            route.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn route_and_netstat_that_cannot_start() {
+        let fake = Fake::new(ROUTE_BINARY, "");
+        FAKE_BINARIES.with(|fakes| {
+            let mut fakes = fakes.borrow_mut();
+            fakes.insert(ROUTE_BINARY, PathBuf::from("/nonexistent/route"));
+            fakes.insert(NETSTAT_BINARY, PathBuf::from("/nonexistent/netstat"));
+        });
+        let error = run_route(&["-n".to_owned()]).await.unwrap_err();
+        assert!(matches!(error, Error::Spawn(_)), "{error:?}");
+        assert!(!existing_route_is_identical(&"192.0.2.0/24".parse().unwrap(), None, None).await);
+        assert!(default_routes(AddressFamily::Ipv4).await.is_empty());
+        drop(fake);
+    }
+
+    #[tokio::test]
+    async fn a_failing_netstat_means_no_default_route() {
+        let netstat = Fake::new(NETSTAT_BINARY, "echo 'netstat: kvm_open' >&2; exit 1");
+        assert!(default_routes(AddressFamily::Ipv6).await.is_empty());
+        assert_eq!(netstat.calls(), ["-rn -f inet6"]);
+    }
+
+    #[tokio::test]
+    async fn a_default_node_needs_a_default_route() {
+        let mut manager = manager();
+        let route = RequiredRoute::new("192.0.2.0/24".parse().unwrap(), NetNode::DefaultNode);
+        assert!(matches!(
+            manager.add_routes(HashSet::from([route])).await,
+            Err(Error::NoDefaultRoute)
+        ));
+        let route = RequiredRoute::new("2001:db8::/32".parse().unwrap(), NetNode::DefaultNode);
+        assert!(matches!(
+            manager.install(&route).await,
+            Err(Error::NoDefaultRoute)
+        ));
+    }
+
+    /// A new default route is announced to listeners, and routes through the default node follow
+    /// it. Listeners that went away are dropped.
+    #[tokio::test]
+    async fn follows_a_new_default_route() {
+        let _netstat = Fake::new(
+            NETSTAT_BINARY,
+            r#"[ "$3" = inet ] && printf 'Internet:\nDestination Gateway Flags Netif Expire\ndefault 192.0.2.1 UGS lo0\n'"#,
+        );
+        let route = Fake::new(ROUTE_BINARY, "");
+        let mut manager = manager();
+        manager.required.insert(RequiredRoute::new(
+            "198.51.100.0/24".parse().unwrap(),
+            NetNode::DefaultNode,
+        ));
+        let (listener, mut events) = mpsc::unbounded_channel();
+        let (gone, _) = mpsc::unbounded_channel();
+        manager.listeners = vec![listener, gone];
+
+        manager.poll_default_routes().await;
+        let default_route = manager.default_routes.0.clone().unwrap();
+        assert_eq!(default_route.interface, "lo0");
+        assert_eq!(default_route.router_ip, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(manager.default_routes.1, None);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(DefaultRouteEvent::AddedOrChangedV4)
+        ));
+        assert_eq!(manager.listeners.len(), 1);
+        assert_eq!(
+            route.calls(),
+            ["-n add -inet -net 198.51.100.0/24 192.0.2.1 -ifp lo0"]
+        );
+
+        // Nothing changed, nothing happens.
+        manager.poll_default_routes().await;
+        assert!(events.try_recv().is_err());
+        assert_eq!(route.calls().len(), 1);
+
+        // A route that cannot be re-added is logged, the manager carries on.
+        manager.default_routes.0 = None;
+        FAKE_BINARIES.with(|fakes| {
+            fakes
+                .borrow_mut()
+                .insert(ROUTE_BINARY, PathBuf::from("/nonexistent/route"))
+        });
+        manager.poll_default_routes().await;
+        assert!(manager.installed.is_empty());
+    }
 
     #[test]
     fn parses_ipv4_default_routes() {

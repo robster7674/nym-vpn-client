@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use nym_routing::RouteManagerHandle;
-use tokio::sync::{Mutex, watch};
+use nym_routing::{DefaultRouteEvent, Error as RoutingError, RouteManagerHandle};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::Connectivity;
@@ -33,14 +33,43 @@ pub async fn spawn_monitor(
     route_manager: RouteManagerHandle,
     shutdown_token: CancellationToken,
 ) -> Result<ConnectivityHandle, Error> {
-    // note: begin observing before initializing the state
-    let mut route_listener = route_manager.default_route_listener().await?;
+    monitor(notify_tx, route_manager, shutdown_token).await
+}
 
-    let initial = match route_manager.get_default_routes().await {
-        Ok((v4_route, v6_route)) => Connectivity::Status {
+/// Where the monitor learns about default routes: the route manager, or a fake in tests.
+#[async_trait::async_trait]
+trait DefaultRoutes: Send + Sync + 'static {
+    async fn listener(&self) -> Result<mpsc::UnboundedReceiver<DefaultRouteEvent>, RoutingError>;
+
+    /// Connectivity as the current default routes tell it.
+    async fn connectivity(&self) -> Result<Connectivity, RoutingError>;
+}
+
+#[async_trait::async_trait]
+impl DefaultRoutes for RouteManagerHandle {
+    async fn listener(&self) -> Result<mpsc::UnboundedReceiver<DefaultRouteEvent>, RoutingError> {
+        self.default_route_listener().await
+    }
+
+    async fn connectivity(&self) -> Result<Connectivity, RoutingError> {
+        let (v4_route, v6_route) = self.get_default_routes().await?;
+        Ok(Connectivity::Status {
             ipv4: v4_route.is_some(),
             ipv6: v6_route.is_some(),
-        },
+        })
+    }
+}
+
+async fn monitor(
+    notify_tx: watch::Sender<Connectivity>,
+    routes: impl DefaultRoutes,
+    shutdown_token: CancellationToken,
+) -> Result<ConnectivityHandle, Error> {
+    // note: begin observing before initializing the state
+    let mut route_listener = routes.listener().await?;
+
+    let initial = match routes.connectivity().await {
+        Ok(connectivity) => connectivity,
         Err(error) => {
             tracing::warn!("Failed to initialize offline monitor: {error}");
             // Fail open: assume that we have connectivity if we cannot determine the existence of
@@ -67,12 +96,8 @@ pub async fn spawn_monitor(
                     if event.is_none() {
                         break;
                     }
-                    let connectivity = match route_manager.get_default_routes().await {
-                        Ok((v4_route, v6_route)) => Connectivity::Status {
-                            ipv4: v4_route.is_some(),
-                            ipv6: v6_route.is_some(),
-                        },
-                        Err(_) => break,
+                    let Ok(connectivity) = routes.connectivity().await else {
+                        break;
                     };
                     let mut state = shared_state.lock().await;
                     if *state != connectivity {
@@ -95,6 +120,149 @@ pub async fn spawn_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::VecDeque, time::Duration};
+
+    /// Default routes that a test controls: each `connectivity` call takes the next answer, and
+    /// `None` is an error.
+    struct FakeRoutes {
+        events: std::sync::Mutex<Option<mpsc::UnboundedReceiver<DefaultRouteEvent>>>,
+        answers: std::sync::Mutex<VecDeque<Option<Connectivity>>>,
+    }
+
+    fn fake_routes(
+        answers: impl IntoIterator<Item = Option<Connectivity>>,
+    ) -> (FakeRoutes, mpsc::UnboundedSender<DefaultRouteEvent>) {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let routes = FakeRoutes {
+            events: std::sync::Mutex::new(Some(events_rx)),
+            answers: std::sync::Mutex::new(answers.into_iter().collect()),
+        };
+        (routes, events_tx)
+    }
+
+    #[async_trait::async_trait]
+    impl DefaultRoutes for FakeRoutes {
+        async fn listener(
+            &self,
+        ) -> Result<mpsc::UnboundedReceiver<DefaultRouteEvent>, RoutingError> {
+            self.events
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(RoutingError::RouteManagerDown)
+        }
+
+        async fn connectivity(&self) -> Result<Connectivity, RoutingError> {
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .flatten()
+                .ok_or(RoutingError::ManagerChannelDown)
+        }
+    }
+
+    const ONLINE: Connectivity = Connectivity::Status {
+        ipv4: true,
+        ipv6: false,
+    };
+    const OFFLINE: Connectivity = Connectivity::Status {
+        ipv4: false,
+        ipv6: false,
+    };
+
+    /// Waits until the monitor has stopped listening for route events.
+    async fn stopped(events_tx: &mpsc::UnboundedSender<DefaultRouteEvent>) {
+        tokio::time::timeout(Duration::from_secs(5), events_tx.closed())
+            .await
+            .expect("the monitor did not stop");
+    }
+
+    #[tokio::test]
+    async fn presumes_online_when_the_routes_are_unknown() {
+        let (routes, events_tx) = fake_routes([None]);
+        let (notify_tx, _notify_rx) = watch::channel(OFFLINE);
+        let handle = monitor(notify_tx, routes, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(handle.connectivity().await, Connectivity::PresumeOnline);
+        drop(events_tx);
+    }
+
+    #[tokio::test]
+    async fn fails_without_a_route_listener() {
+        let (routes, _events_tx) = fake_routes([]);
+        routes.events.lock().unwrap().take();
+        let (notify_tx, _notify_rx) = watch::channel(OFFLINE);
+        assert!(matches!(
+            monitor(notify_tx, routes, CancellationToken::new()).await,
+            Err(Error::StartRouteMonitor(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn notifies_changes_and_stops_when_the_routes_cannot_be_read() {
+        let (routes, events_tx) = fake_routes([Some(OFFLINE), Some(ONLINE), Some(ONLINE), None]);
+        let (notify_tx, mut notify_rx) = watch::channel(OFFLINE);
+        let handle = monitor(notify_tx, routes, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(handle.connectivity().await, OFFLINE);
+
+        events_tx.send(DefaultRouteEvent::AddedOrChangedV4).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), notify_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*notify_rx.borrow_and_update(), ONLINE);
+        assert_eq!(handle.connectivity().await, ONLINE);
+
+        // The same connectivity again is not notified, and an error stops the monitor.
+        events_tx.send(DefaultRouteEvent::AddedOrChangedV6).unwrap();
+        events_tx.send(DefaultRouteEvent::RemovedV6).unwrap();
+        stopped(&events_tx).await;
+        assert!(!notify_rx.has_changed().unwrap_or(false));
+        assert_eq!(handle.connectivity().await, ONLINE);
+    }
+
+    #[tokio::test]
+    async fn stops_when_nobody_is_notified() {
+        let (routes, events_tx) = fake_routes([Some(ONLINE), Some(OFFLINE)]);
+        let (notify_tx, notify_rx) = watch::channel(ONLINE);
+        let handle = monitor(notify_tx, routes, CancellationToken::new())
+            .await
+            .unwrap();
+        drop(notify_rx);
+        events_tx.send(DefaultRouteEvent::RemovedV4).unwrap();
+        stopped(&events_tx).await;
+        // The state is updated before the notification fails.
+        assert_eq!(handle.connectivity().await, OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn stops_on_shutdown_and_when_the_route_manager_goes_away() {
+        let (routes, events_tx) = fake_routes([Some(ONLINE)]);
+        let (notify_tx, _notify_rx) = watch::channel(ONLINE);
+        let shutdown_token = CancellationToken::new();
+        monitor(notify_tx, routes, shutdown_token.clone())
+            .await
+            .unwrap();
+        shutdown_token.cancel();
+        stopped(&events_tx).await;
+
+        let (routes, events_tx) = fake_routes([Some(ONLINE)]);
+        let (notify_tx, notify_rx) = watch::channel(ONLINE);
+        monitor(notify_tx, routes, CancellationToken::new())
+            .await
+            .unwrap();
+        drop(events_tx);
+        // The monitor drops its sender when it ends.
+        let mut notify_rx = notify_rx;
+        tokio::time::timeout(Duration::from_secs(5), notify_rx.changed())
+            .await
+            .unwrap()
+            .unwrap_err();
+    }
 
     /// Follows the default routes of the machine, which needs one.
     #[tokio::test]

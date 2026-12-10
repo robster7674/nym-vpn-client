@@ -50,3 +50,4 @@ features = ["Win32_NetworkManagement_Ndis", "Win32_Globalization"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
