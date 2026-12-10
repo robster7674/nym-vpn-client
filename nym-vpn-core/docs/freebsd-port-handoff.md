@@ -6,7 +6,32 @@ carries traffic, cleans up after itself and is fit for an upstream PR.
 Tracking issue: robster7674/nym-vpn-client#1. PRD: [freebsd-port-prd.md](freebsd-port-prd.md). Branch
 `freebsd-port-poc` (draft PR #11). Fork only: nothing goes upstream without Rob's explicit approval (#10).
 
-## Where it stands (2026-11-09, FreeBSD 15.1 amd64)
+## Where it stands (2026-12-10)
+
+Everything that can be tested without a Nym account is done and passes on FreeBSD 15.1 amd64. The one thing left is a
+full end-to-end run against the Nym network with a test account, on amd64 and arm64:
+[freebsd-e2e.sh](freebsd-e2e.sh) does it and reports each check as PASS or FAIL.
+
+| Area | State | Tested by |
+| --- | --- | --- |
+| Build: nym-vpnd, nym-vpnc, libwg (amd64, arm64) | done | cross-build; CI workflow `ci-nym-vpn-core-freebsd.yml` (not run yet, see below) |
+| Daemon as an rc.d service, IPC over the Unix socket, group check | done | VM: service start/stop, `kill -9` restart, status as a non-root member, stalled clients |
+| WireGuard data path, one hop (wireguard-go on tun) | done | root test against a real WireGuard peer in a vnet jail: IPv4, IPv6, UDP back into the host |
+| WireGuard data path, two hops (netstack entry, in-tunnel proxies, exit on tun) | done | root test against two peers in a vnet jail: ping and TCP through both hops |
+| WireGuard disconnect (wgTurnOff) | fixed this round | both data-path tests stop their tunnels; the tun devices are gone afterwards |
+| Mixnet device: IPv4 and IPv6 on tun with IFHEAD | done | root test on a real tun device |
+| Routing: /1 split, PF_ROUTE monitor, takeover rules, PPPoE uplinks | done | 22 tests, 4 of them as root |
+| Firewall: pf anchor, kill switch, state kills, crash recovery, ruleset checks | done | 37 tests, 6 of them as root against the real pfctl |
+| DNS: resolvconf, crash recovery | done | 6 tests, 2 of them as root |
+| Offline monitor | done | 7 tests |
+| Config: atomic writes, unreadable files kept | done | Linux and FreeBSD tests |
+| Real gateways, account, bandwidth, DNS through the tunnel, leaks, reconnect, network change | **open** | needs a test account: `freebsd-e2e.sh` |
+| arm64 | builds and starts; **not connected yet** | `freebsd-e2e.sh` on the arm64 VM |
+
+Coverage of the production lines in the port's FreeBSD files: 96.1% (894 of 930). Upstream-facing findings are in
+[freebsd-upstream-issues.md](freebsd-upstream-issues.md).
+
+## First test run on a cloud VM (2026-11-09, FreeBSD 15.1 amd64)
 
 Works, verified on the test VM:
 - `nym-vpnd` and `nym-vpnc` build, run as an rc.d service and talk to each other.
@@ -191,6 +216,67 @@ with a NUL byte, or `getgrouplist` failing.
 Two traps in the VM runs: the host disk filled up during a run, which made the VM's disk writes fail and a run hang;
 and the VM's own root filesystem filled with payload copies from earlier runs. Clean both between runs.
 
+### Fifth round (2026-12-10): data path, disconnect hang, CI
+
+- **WireGuard disconnect hung for good.** wireguard-go destroys the tun interface when it stops, and FreeBSD's
+  `tun_destroy` sleeps until every descriptor of the device is closed. `connected_tunnel` still held its own
+  descriptors (for the Tombstone), so `wgTurnOff` never returned; `procstat -kk` shows `tun_destroy` in `cv_wait_sig`.
+  This is most likely item 3 of the first run ("disconnect hangs in Disconnecting"). On FreeBSD the descriptors are now
+  closed before the stop, and libwg makes the fd non-blocking so a reader cannot hold the device open either
+  (5c0f001b9).
+- **Mixnet packets were rejected.** The vendored tun patch wrote the ethertype as the IFHEAD header instead of the
+  address family; tun(4) answered EAFNOSUPPORT. Fixed (3dbe175be), found by the root test on a real device.
+- **A rebuilt libwg.a was ignored by cargo** until nym-wg-go itself changed. The build script now tracks it.
+- **Config files** are written atomically, and an unreadable one is kept as `<name>.unreadable[.N]` instead of being
+  overwritten; the global config gets the same treatment. Proxy accept loops pause after an error (d4009fa13).
+- **Fault injection.** The pfctl, route(8), netstat and sysctl paths now go through a test seam with fake scripts, so
+  their failure paths are tested; the offline monitor gets a fake route manager (cc22d4f66).
+- **Data-path tests.** Two root tests build a vnet jail with an epair and real wg(4) peers: one hop with wireguard-go
+  on a tun device, and two hops as `connected_tunnel` builds them (netstack entry, in-tunnel UDP and TCP proxies, exit
+  tunnel on tun). Both stop their tunnels and check that the tun devices are gone.
+- **CI.** `.github/workflows/ci-nym-vpn-core-freebsd.yml` builds libwg, runs clippy, builds the binaries and runs every
+  FreeBSD suite with the root tests in a FreeBSD 15.1 VM (vmactions/freebsd-vm). It has not run yet: this fork has run
+  no Actions for the branch since 2026-11-09, and a manual dispatch needs the workflow on the default branch. Enable
+  Actions for pull requests on the fork, or run it once the workflow reaches `develop`.
+- **E2E script.** `freebsd-e2e.sh` was rewritten: both modes, the exit address against the uplink's, IPv6 leaks, DNS and resolver bypass, LAN
+  allow/block, reconnect, network change, disconnect cleanup, and a crash while connected. It reads the uplink from the
+  system, takes the mnemonic from a root-only file without logging it, and restores the network from a watchdog.
+- **Logging.** As a service the daemon logs to `/var/log/nym-vpnd/nym-vpnd.log`; only output from before its logger
+  starts reaches syslog. The rc.d script's comment now says so.
+
+Results in the QEMU VM (FreeBSD 15.1), root-only tests included:
+
+| Suite | As root | As a normal user |
+| --- | --- | --- |
+| routing | 22 | 18 (4 need root) |
+| firewall | 37 | 31 (6 need root) |
+| DNS | 6 | 4 (2 need root) |
+| IPC | 23 | 22 (1 needs root) |
+| offline monitor | 7 | |
+| nym-vpnd | 1 | |
+| nym-vpn-lib | 134, both data-path tests included | |
+
+Every suite leaves pf disabled with no rules, the default route in place, and no tun device, jail or epair behind.
+The daemon answers at once, answers a non-root group member while three clients stall, and restarts cleanly after
+`kill -9`, as a plain process and under the rc.d script. It takes 8 to 12 s to stop in the VM, which has no internet:
+the VPN service waits for its gateway-directory fetches to give up. That is not FreeBSD-specific.
+
+Coverage of production lines (lines before the test module; root tests included):
+
+| File | Fourth round | Now |
+| --- | --- | --- |
+| tun_ipv6 | 100% | 100% |
+| DNS | 100% | 100% |
+| firewall | 89.5% | 97.7% |
+| IPC accept loop (`authentication/mod.rs`) | 71.7% | 96.3% |
+| routing | 91.5% | 94.0% |
+| offline monitor | 78.4% | 94.0% |
+| IPC authentication (`authentication/freebsd.rs`) | 89.1% | 92.3% |
+
+What is left needs a kernel fault (a routing socket that cannot be opened or read) or cannot happen on a running
+system (a user name with a NUL byte, `getgrouplist` failing, an authentication that times out in a test that does not
+wait 10 s). The patched lines of the vendored tun crate are all covered.
+
 ### Cross-checking without a VM
 
 `cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):
@@ -206,7 +292,8 @@ export CC_x86_64_unknown_freebsd=~/bin/fbsd-cc AR_x86_64_unknown_freebsd=llvm-ar
 cargo clippy --target x86_64-unknown-freebsd -p nym-vpnd -p nym-vpnc
 ```
 
-Linking still needs a FreeBSD machine, because `libwg.a` is built with cgo there.
+Linking works the same way with `-fuse-ld=lld` in the wrapper and libwg built with cgo against the sysroot; see the
+QEMU section above.
 
 ## Bugs found on the way, all fixed on the branch
 
@@ -222,8 +309,8 @@ Linking still needs a FreeBSD machine, because `libwg.a` is built with cgo there
 - Source is `~/src/nym-vpn-client` on the VM. Build with `cargo build -p nym-vpnd -p nym-vpnc` in `nym-vpn-core`
   (debug build, about 3 minutes, binaries are 3 GB), then `sudo install` into `/usr/local/bin` and
   `sudo service nym_vpnd restart`. rc.d script: `crates/nym-vpnd/freebsd/nym_vpnd`.
-- Test run: [freebsd-e2e.sh](freebsd-e2e.sh) in this directory is the script used (copy to `~/e2e2.sh`).
-  Start it detached with `daemon -f -o /tmp/e2e.out sh ~/e2e2.sh <name>`; `nohup ... &` over SSH did not start it.
+- Test run: [freebsd-e2e.sh](freebsd-e2e.sh), as root: `sh freebsd-e2e.sh [wireguard] [mixnet]`. Start it detached
+  with `daemon -f -o /root/e2e.out sh freebsd-e2e.sh`; `nohup ... &` over SSH did not start it.
 
 ### Things that cost hours
 
@@ -236,12 +323,15 @@ Linking still needs a FreeBSD machine, because `libwg.a` is built with cgo there
 - The core dump from the crash is `/nym-vpnd.core` (346 MB, ELF64 `ET_CORE`, OSABI FreeBSD). Cores contain the account
   and WireGuard keys; treat them as secrets.
 
-## Suggested order
+## What is left
 
-1. Build the branch on the VM and rerun the end-to-end script: traffic over IPv4 and IPv6 with IP literals, then DNS,
-   then disconnect. Each needs a log line you can read; add logging first if the daemon is silent.
-2. Kill the daemon while connected and check that the next start leaves no anchor rules, no `*.nym` resolvconf record
-   and no routes through a dead tun device (#13).
-3. Mixnet mode, then reconnect and network change (the checklist in #4).
-4. arm64 connect.
-5. Decide on #6 (`if_wg` instead of wireguard-go) and #8 (split tunnelling).
+Only the end-to-end run needs anything that is not in the repository: a funded test account.
+
+1. On the amd64 VM: build and install the branch, start the service, then
+   `NYM_MNEMONIC_FILE=/root/mnemonic daemon -f -o /root/e2e.out sh freebsd-e2e.sh`. Check that every line is PASS.
+   Watch `/var/log/nym-vpnd/nym-vpnd.log` during the disconnect: it should take seconds now.
+2. The same on the arm64 VM.
+3. Then, outside the code: report the upstream issues (with Rob's approval, #10), coordinate with Lennet's os-nymvpn,
+   and take PR #11 out of draft.
+
+Decisions that do not block a release: #6 (`if_wg` instead of wireguard-go) and #8 (split tunnelling).

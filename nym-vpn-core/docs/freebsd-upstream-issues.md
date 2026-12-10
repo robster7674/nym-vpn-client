@@ -139,6 +139,11 @@ this hid a libwg fix from a test run. Fix (5c0f001b9): `rerun-if-changed` on the
   With `allow_lan` both are allowed. Whether a DHCP client is affected depends on whether it renews through a filtered
   socket or through BPF.
 
+- **Shutdown waits for gateway fetches when offline (low).** Without internet, `nym-vpnd` takes 8 to 12 s to stop
+  after SIGTERM: the VPN service exits only once its gateway-directory requests (the Fastly front doors) have failed.
+  Seen on FreeBSD in a VM without internet; the code is shared, so other platforms likely behave the same. Not looked
+  into further.
+
 ## FreeBSD only, fixed on the branch
 
 - **`wgTurnOn` was declared without `mtu` on FreeBSD.** The `cfg(any(linux, macos))` gate shifted every FFI argument
