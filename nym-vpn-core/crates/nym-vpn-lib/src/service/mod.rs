@@ -8,6 +8,7 @@ mod network_manager;
 mod socks5;
 mod vpn_service;
 
+pub(crate) use config::keep_unreadable_file;
 pub use config::{
     ConfigSetupError, DEFAULT_GLOBAL_CONFIG_FILE_JSON, DEFAULT_GLOBAL_CONFIG_FILE_TOML,
     ProfileSpecifics, read_json_config_file, read_toml_config_file, write_json_config_file,

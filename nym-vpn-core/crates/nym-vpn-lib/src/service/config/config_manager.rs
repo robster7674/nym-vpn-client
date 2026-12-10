@@ -22,7 +22,7 @@ use crate::{
             VpnServiceConfigVersion, geo_exclusion_settings, legacy, profile::ProfileSpecifics,
         },
         error::{Error, GeoExclusionConfigError, Result},
-        read_json_config_file, read_toml_config_file, write_json_config_file,
+        keep_unreadable_file, read_json_config_file, read_toml_config_file, write_json_config_file,
     },
     tunnel_state_machine::{
         DnsOptions, GatewayPerformanceOptions, MixnetTunnelOptions, TunnelSettings,
@@ -59,31 +59,34 @@ impl VpnServiceConfigManager {
         let toml_config_path = network_config_dir.join(DEFAULT_CONFIG_FILE_TOML);
         let json_config_path = network_config_dir.join(DEFAULT_CONFIG_FILE_JSON);
         let mut persist = true;
-        let (config, version) =
+        // A file that cannot be read is kept aside, and the next one is tried: the TOML file if
+        // the JSON file was unreadable, then the defaults. Each round moves one file away.
+        let (config, version) = loop {
             match Self::read_from_file(&toml_config_path, &json_config_path).await {
-                Ok((config, version)) => (config, version),
+                Ok(read) => break read,
                 Err(e) => {
                     trace_err_chain!(
                         e,
-                        "Failed to read service config file {}; using default",
+                        "Failed to read service config file {}",
                         json_config_path.display()
                     );
-                    // The defaults are written next, and the TOML file is removed: keep the file
-                    // that could not be read, so that the settings in it are not lost.
                     let unreadable = if json_config_path.exists() {
                         &json_config_path
-                    } else {
+                    } else if toml_config_path.exists() {
                         &toml_config_path
+                    } else {
+                        break (nym_vpn_lib_types::VpnServiceConfig::default(), None);
                     };
-                    if unreadable.exists() {
-                        persist = Self::keep_unreadable_file(unreadable).await;
+                    if !keep_unreadable_file(unreadable).await {
+                        // Without a copy of an unreadable file, nothing is written over it.
+                        persist = false;
+                        break (nym_vpn_lib_types::VpnServiceConfig::default(), None);
                     }
-                    (nym_vpn_lib_types::VpnServiceConfig::default(), None)
                 }
-            };
+            }
+        };
 
         let config_manager = Self {
-            // Without a copy of an unreadable file, nothing is written over it.
             json_config_path: persist.then_some(json_config_path),
             config: Box::new(config),
             tunnel_event_tx,
@@ -452,31 +455,6 @@ impl VpnServiceConfigManager {
     }
 
     /// Returns the configuration as well as the version read from file.
-    /// Renames a config file that could not be read to `<name>.unreadable`. Returns whether it
-    /// was kept.
-    async fn keep_unreadable_file(path: &Path) -> bool {
-        let mut kept = path.as_os_str().to_owned();
-        kept.push(".unreadable");
-        let kept = PathBuf::from(kept);
-        match fs::rename(path, &kept).await {
-            Ok(()) => {
-                tracing::warn!(
-                    "Kept the unreadable config file as {}; its settings are not used",
-                    kept.display()
-                );
-                true
-            }
-            Err(e) => {
-                trace_err_chain!(
-                    e,
-                    "Failed to keep the unreadable config file {}; not writing the config",
-                    path.display()
-                );
-                false
-            }
-        }
-    }
-
     async fn read_from_file(
         toml_config_path: &Path,
         json_config_path: &Path,

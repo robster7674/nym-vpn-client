@@ -155,7 +155,12 @@ impl LazySocks5 {
             tokio::select! {
                 result = listener.accept() => match result {
                     Ok((stream, addr)) => self.handle_connection(stream, addr),
-                    Err(e) => error!("Failed to accept connection: {e}"),
+                    Err(e) => {
+                        error!("Failed to accept connection: {e}");
+                        // Pause, so that a persistent error such as running out of file descriptors
+                        // does not spin the CPU and flood the log.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
                 },
                 _ = idle_check.tick() => {
                     self.check_idle_timeout().await;

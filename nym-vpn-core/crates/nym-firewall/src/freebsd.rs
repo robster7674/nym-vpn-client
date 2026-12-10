@@ -196,6 +196,8 @@ impl Firewall {
             );
             pfctl_load(&[], &main_ruleset())?;
             self.replaced_main_ruleset = true;
+        } else if !self.replaced_main_ruleset {
+            warn_about_anchor_bypasses();
         }
         pfctl_load(&["-a", ANCHOR_NAME], &generate_rules(&policy))?;
         // Saved before pf is enabled, so a crash right after still finds it.
@@ -548,6 +550,35 @@ fn anchor_is_evaluated_first(rules: &str) -> bool {
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with("scrub "))
         .is_some_and(|line| line == anchor)
+}
+
+/// Logs what in an administrator's ruleset lets traffic around the anchor: translation rules with
+/// `pass`, whose traffic is not filtered at all, and interfaces that pf skips (`set skip on`).
+/// The policy cannot see such traffic; the administrator has to change the ruleset.
+fn warn_about_anchor_bypasses() {
+    let nat = pfctl(&["-s", "nat"]).unwrap_or_default();
+    let interfaces = pfctl(&["-s", "Interfaces", "-v"]).unwrap_or_default();
+    for bypass in anchor_bypasses(&nat, &interfaces) {
+        tracing::warn!("{bypass}: this traffic is not filtered by the VPN firewall");
+    }
+}
+
+/// The rules and interfaces in `pfctl -s nat` and `pfctl -s Interfaces -v` output whose traffic
+/// skips the filter rules, and so the anchor. The loopback interface is fine to skip.
+fn anchor_bypasses(nat: &str, interfaces: &str) -> Vec<String> {
+    let rules = nat.lines().map(str::trim).filter(|line| {
+        ["nat pass", "rdr pass", "binat pass"]
+            .iter()
+            .any(|translation| line.starts_with(translation))
+    });
+    let skipped = interfaces.lines().filter_map(|line| {
+        let name = line.trim().strip_suffix("(skip)")?.trim();
+        (!name.starts_with("lo")).then(|| format!("pf skips interface {name}"))
+    });
+    rules
+        .map(|rule| format!("pf rule `{rule}`"))
+        .chain(skipped)
+        .collect()
 }
 
 fn is_enabled() -> Result<bool> {
@@ -1012,6 +1043,55 @@ case "$*" in
 esac"#
             ),
         )
+    }
+
+    #[test]
+    fn finds_what_bypasses_the_anchor() {
+        let nat = "nat on em0 inet from 10.0.0.0/8 to any -> (em0) round-robin\n\
+                   rdr pass on em0 inet proto tcp from any to any port = 8080 -> 10.0.0.2\n\
+                   binat pass on em1 inet from 10.0.0.3 to any -> 192.0.2.3\n";
+        let interfaces = "all\nem0\nem1 (skip)\nlo0 (skip)\nlo\n";
+        assert_eq!(
+            anchor_bypasses(nat, interfaces),
+            [
+                "pf rule `rdr pass on em0 inet proto tcp from any to any port = 8080 -> 10.0.0.2`",
+                "pf rule `binat pass on em1 inet from 10.0.0.3 to any -> 192.0.2.3`",
+                "pf skips interface em1",
+            ]
+        );
+        assert!(anchor_bypasses("", "lo0 (skip)\n").is_empty());
+    }
+
+    /// With an administrator's ruleset that evaluates the anchor, the ruleset is kept and what
+    /// bypasses the anchor is looked up.
+    #[test]
+    fn an_admins_ruleset_is_used_and_checked() {
+        let fake = Fake::new(
+            PFCTL,
+            r#"[ -t 0 ] || cat > /dev/null
+case "$*" in
+  "-s info") echo "Status: Enabled for 1 days 00:00:00" ;;
+  "-s rules") printf 'scrub in all fragment reassemble\nanchor "nym" all\npass all\n' ;;
+  "-s Interfaces -v") printf 'em0 (skip)\n' ;;
+esac"#,
+        );
+        let mut firewall = firewall_for(&fake);
+        firewall.apply_policy(blocked()).unwrap();
+        assert!(!firewall.replaced_main_ruleset);
+        assert!(!fake.state_file().exists());
+        assert_eq!(
+            fake.calls(),
+            [
+                "-a nym -s rules",
+                "-s info",
+                "-s rules",
+                "-s nat",
+                "-s Interfaces -v",
+                "-a nym -f -",
+                "-e",
+                "-s states -vv",
+            ]
+        );
     }
 
     fn blocked() -> FirewallPolicy {

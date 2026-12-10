@@ -303,6 +303,9 @@ async fn accept_loop(
                     }
                     Err(err) => {
                         tracing::warn!("SOCKS5 accept error: {err}");
+                        // Pause, so that a persistent error such as running out of file descriptors
+                        // does not spin the CPU and flood the log.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 }
             }

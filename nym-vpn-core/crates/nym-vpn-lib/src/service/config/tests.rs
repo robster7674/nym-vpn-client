@@ -2047,3 +2047,33 @@ async fn unreadable_config_files_are_kept() {
         assert!(dir.join(DEFAULT_CONFIG_FILE_JSON).exists(), "{file_name}");
     }
 }
+
+/// When the JSON config is unreadable, a legacy TOML config next to it is read instead of being
+/// removed, and a second unreadable file does not replace the first one kept.
+#[tokio::test]
+async fn a_legacy_config_is_read_when_the_json_config_is_unreadable() {
+    let temp_dir = tempdir().unwrap();
+    let dir = temp_dir.path();
+    let json = dir.join(DEFAULT_CONFIG_FILE_JSON);
+    fs::write(&json, "{ truncated").await.unwrap();
+    let legacy =
+        "[entry_point.Location]\nlocation = \"FR\"\n\n[exit_point.Location]\nlocation = \"BE\"\n";
+    fs::write(dir.join(DEFAULT_CONFIG_FILE_TOML), legacy)
+        .await
+        .unwrap();
+
+    let config_manager = VpnServiceConfigManager::new(dir, None).await.unwrap();
+    assert_ne!(
+        config_manager.config(),
+        &nym_vpn_lib_types::VpnServiceConfig::default()
+    );
+    assert!(!dir.join(DEFAULT_CONFIG_FILE_TOML).exists());
+    let kept = dir.join(format!("{DEFAULT_CONFIG_FILE_JSON}.unreadable"));
+    assert_eq!(fs::read_to_string(&kept).await.unwrap(), "{ truncated");
+
+    fs::write(&json, "{ again").await.unwrap();
+    VpnServiceConfigManager::new(dir, None).await.unwrap();
+    assert_eq!(fs::read_to_string(&kept).await.unwrap(), "{ truncated");
+    let kept_again = dir.join(format!("{DEFAULT_CONFIG_FILE_JSON}.unreadable.1"));
+    assert_eq!(fs::read_to_string(&kept_again).await.unwrap(), "{ again");
+}

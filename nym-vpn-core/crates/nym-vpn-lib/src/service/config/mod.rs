@@ -419,27 +419,76 @@ where
             error,
         })?;
 
-    let file = fs::File::create(file_path)
-        .await
-        .map_err(|error| ConfigSetupError::WriteFile {
-            file: file_path.to_path_buf(),
-            error,
-        })?;
+    // The new contents go to a temporary file that replaces the config file only once it is
+    // complete and on disk, so a crash or power loss during the write cannot leave a truncated
+    // config file behind.
+    let mut temporary = file_path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let write_error = |error| ConfigSetupError::WriteFile {
+        file: file_path.to_path_buf(),
+        error,
+    };
 
+    let file = fs::File::create(&temporary).await.map_err(write_error)?;
     let mut writer = io::BufWriter::new(file);
-
-    writer
-        .write_all(&json_bytes)
-        .await
-        .map_err(|error| ConfigSetupError::WriteFile {
-            file: file_path.to_path_buf(),
-            error,
-        })?;
+    writer.write_all(&json_bytes).await.map_err(write_error)?;
     writer
         .flush() // This is important!
         .await
-        .map_err(|error| ConfigSetupError::WriteFile {
-            file: file_path.to_path_buf(),
-            error,
-        })
+        .map_err(write_error)?;
+    writer.get_ref().sync_all().await.map_err(write_error)?;
+    drop(writer);
+
+    if let Err(error) = fs::rename(&temporary, file_path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(write_error(error));
+    }
+    // The rename itself is on disk once the directory is.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(config_dir).await {
+        let _ = dir.sync_all().await;
+    }
+    Ok(())
+}
+
+/// Moves a config file that could not be read out of the way, to `<name>.unreadable`, or
+/// `<name>.unreadable.<n>` if an earlier one is there, so that the settings in it are not lost
+/// when the defaults are written. Returns whether the file was kept.
+pub(crate) async fn keep_unreadable_file(path: &Path) -> bool {
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(".unreadable");
+    let mut candidate = PathBuf::from(&kept);
+    for n in 1..100 {
+        if !fs::try_exists(&candidate).await.unwrap_or(true) {
+            break;
+        }
+        let mut numbered = kept.clone();
+        numbered.push(format!(".{n}"));
+        candidate = PathBuf::from(numbered);
+    }
+    let kept = candidate;
+    if fs::try_exists(&kept).await.unwrap_or(true) {
+        tracing::error!(
+            "Not keeping the unreadable config file {}: too many kept already",
+            path.display()
+        );
+        return false;
+    }
+    match fs::rename(path, &kept).await {
+        Ok(()) => {
+            tracing::warn!(
+                "Kept the unreadable config file as {}; its settings are not used",
+                kept.display()
+            );
+            true
+        }
+        Err(error) => {
+            tracing::error!(
+                "Failed to keep the unreadable config file {}: {error}",
+                path.display()
+            );
+            false
+        }
+    }
 }
