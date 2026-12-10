@@ -1,12 +1,9 @@
 // Copyright 2023 - Nym Technologies SA <contact@nymtech.net>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{io, net::Ipv6Addr, process::Command};
 #[cfg(target_os = "freebsd")]
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    os::fd::RawFd,
-};
+use std::net::{IpAddr, Ipv4Addr};
+use std::{io, net::Ipv6Addr, process::Command};
 
 #[cfg(target_os = "linux")]
 pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
@@ -52,23 +49,9 @@ fn ipv6_args(device_name: &str, ipv6_addr: Ipv6Addr) -> Vec<String> {
     ]
 }
 
-// `TUNSIFHEAD` and `TUNGIFHEAD` from <net/if_tun.h>.
-#[cfg(target_os = "freebsd")]
-nix::ioctl_write_ptr_bad!(tun_set_ifhead, 0x8004_7460, nix::libc::c_int);
+// `TUNGIFHEAD` from <net/if_tun.h>, to check the mode in tests.
 #[cfg(all(test, target_os = "freebsd"))]
 nix::ioctl_read_bad!(tun_get_ifhead, 0x4004_7461, nix::libc::c_int);
-
-/// Turns off the address family header on a tun device, which is what the tun crate expects.
-///
-/// A tun device keeps this mode until it is destroyed, so a device that ppp(8), OpenVPN or
-/// wireguard-go used before still has it, and every packet would then be framed wrongly.
-#[cfg(target_os = "freebsd")]
-pub fn disable_tun_header(fd: RawFd) -> io::Result<()> {
-    let off: nix::libc::c_int = 0;
-    // SAFETY: `fd` is an open tun device and the argument is a valid int.
-    unsafe { tun_set_ifhead(fd, &off) }.map_err(io::Error::from)?;
-    Ok(())
-}
 
 #[cfg(target_os = "macos")]
 pub fn set_ipv6_addr(device_name: &str, ipv6_addr: Ipv6Addr) -> io::Result<()> {
@@ -173,32 +156,185 @@ mod tests {
         );
     }
 
-    /// Clears the header mode that an earlier user of a tun device left set, requires root.
+    /// Sums 16-bit words in the ones' complement way of IP checksums.
+    fn checksum(chunks: &[&[u8]]) -> u16 {
+        let bytes: Vec<u8> = chunks.concat();
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|word| u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn udp(src_port: u16, dst_port: u16, payload: &[u8], pseudo_header: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u16;
+        let mut udp = [
+            &src_port.to_be_bytes()[..],
+            &dst_port.to_be_bytes(),
+            &len.to_be_bytes(),
+            &[0, 0],
+            payload,
+        ]
+        .concat();
+        let sum = checksum(&[pseudo_header, &udp]);
+        udp[6..8].copy_from_slice(&sum.to_be_bytes());
+        udp
+    }
+
+    fn udp_v6(src: Ipv6Addr, dst: Ipv6Addr, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let pseudo = [
+            &src.octets()[..],
+            &dst.octets(),
+            &len.to_be_bytes(),
+            &[0, 0, 0, 17],
+        ]
+        .concat();
+        let udp = udp(40000, dst_port, payload, &pseudo);
+        let header = [
+            &[0x60, 0, 0, 0][..],
+            &(udp.len() as u16).to_be_bytes(),
+            &[17, 64],
+            &src.octets(),
+            &dst.octets(),
+        ]
+        .concat();
+        [header, udp].concat()
+    }
+
+    fn udp_v4(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u16;
+        let pseudo = [
+            &src.octets()[..],
+            &dst.octets(),
+            &[0, 17],
+            &len.to_be_bytes(),
+        ]
+        .concat();
+        let udp = udp(40000, dst_port, payload, &pseudo);
+        let total = (20 + udp.len()) as u16;
+        let mut header = [
+            &[0x45, 0][..],
+            &total.to_be_bytes(),
+            &[0, 0, 0, 0, 64, 17, 0, 0],
+            &src.octets(),
+            &dst.octets(),
+        ]
+        .concat();
+        let sum = checksum(&[&header]);
+        header[10..12].copy_from_slice(&sum.to_be_bytes());
+        [header, udp].concat()
+    }
+
+    /// Reads packets from the device until one ends with `payload`, for at most five seconds.
+    fn receive(device: &tun::Device, payload: &[u8]) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut buf = [0u8; 2000];
+        while std::time::Instant::now() < deadline {
+            if let Ok(len) = device.recv_timeout(&mut buf, std::time::Duration::from_millis(200))
+                && buf[..len].ends_with(payload)
+            {
+                return buf[..len].to_vec();
+            }
+        }
+        panic!("no packet with {payload:?} came out of the device");
+    }
+
+    /// The mixnet device carries IPv6 and IPv4 both ways with the address family header,
+    /// requires root.
     #[test]
     #[ignore = "creates a tun device, requires root"]
-    fn turns_off_the_tun_header() {
-        use std::os::fd::AsRawFd;
+    fn the_mixnet_device_carries_ipv6_and_ipv4() {
+        use std::{net::UdpSocket, os::fd::AsRawFd, time::Duration};
 
-        let device = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tun9")
-            .unwrap();
-        let fd = device.as_raw_fd();
-        let header = || {
+        let run = |program: &str, args: &[&str]| {
+            assert!(
+                Command::new(program).args(args).status().unwrap().success(),
+                "{program} {args:?}"
+            );
+        };
+        let header_mode = |device: &tun::Device| {
             let mut on: nix::libc::c_int = -1;
-            unsafe { tun_get_ifhead(fd, &mut on) }.unwrap();
+            unsafe { tun_get_ifhead(device.as_raw_fd(), &mut on) }.unwrap();
             on
         };
-        let on: nix::libc::c_int = 1;
-        unsafe { tun_set_ifhead(fd, &on) }.unwrap();
-        assert_eq!(header(), 1);
+        let mut config = tun::Configuration::default();
+        config.tun_name("tun5");
+        config.platform_config(|platform_config| {
+            platform_config.packet_information(true);
+        });
+        let device = tun::create(&config).unwrap();
+        assert_eq!(header_mode(&device), 1);
 
-        disable_tun_header(fd).unwrap();
-        assert_eq!(header(), 0);
+        let (local4, peer4) = (Ipv4Addr::new(10, 5, 5, 2), Ipv4Addr::new(10, 5, 5, 1));
+        let (local6, peer6): (Ipv6Addr, Ipv6Addr) =
+            ("fd00:5::2".parse().unwrap(), "fd00:5::1".parse().unwrap());
+        set_ipv4_addr("tun5", local4, Some(IpAddr::V4(peer4)), 1400).unwrap();
+        set_ipv6_addr("tun5", local6).unwrap();
+        run(
+            "/sbin/route",
+            &[
+                "-n",
+                "add",
+                "-inet6",
+                "-host",
+                &peer6.to_string(),
+                "-interface",
+                "tun5",
+            ],
+        );
 
+        // Into the host: a packet written to the device reaches a socket on the tunnel address.
+        let socket6 = UdpSocket::bind((local6, 0)).unwrap();
+        socket6
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let port6 = socket6.local_addr().unwrap().port();
+        device
+            .send(&udp_v6(peer6, local6, port6, b"in over IPv6"))
+            .unwrap();
+        let mut buf = [0u8; 100];
+        let (len, from) = socket6
+            .recv_from(&mut buf)
+            .expect("the IPv6 packet was not delivered");
+        assert_eq!(&buf[..len], b"in over IPv6");
+        assert_eq!(from.ip(), IpAddr::V6(peer6));
+
+        let socket4 = UdpSocket::bind((local4, 0)).unwrap();
+        socket4
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let port4 = socket4.local_addr().unwrap().port();
+        device
+            .send(&udp_v4(peer4, local4, port4, b"in over IPv4"))
+            .unwrap();
+        let (len, _) = socket4
+            .recv_from(&mut buf)
+            .expect("the IPv4 packet was not delivered");
+        assert_eq!(&buf[..len], b"in over IPv4");
+
+        // Out of the host: a datagram to the peer comes out of the device without the header.
+        socket6.send_to(b"out over IPv6", (peer6, 9)).unwrap();
+        let packet = receive(&device, b"out over IPv6");
+        assert_eq!(packet[0] >> 4, 6, "{packet:?}");
+        socket4.send_to(b"out over IPv4", (peer4, 9)).unwrap();
+        let packet = receive(&device, b"out over IPv4");
+        assert_eq!(packet[0] >> 4, 4, "{packet:?}");
+
+        // Opened again without the header, the device is reset to IPv4 only.
         drop(device);
-        let _ = Command::new("ifconfig").args(["tun9", "destroy"]).status();
+        let mut config = tun::Configuration::default();
+        config.tun_name("tun5");
+        let device = tun::create(&config).unwrap();
+        assert_eq!(header_mode(&device), 0);
+        drop(device);
+        let _ = Command::new("/sbin/route")
+            .args(["-n", "delete", "-inet6", "-host", &peer6.to_string()])
+            .status();
+        run("ifconfig", &["tun5", "destroy"]);
     }
 
     /// Configures a real tun device, requires root.

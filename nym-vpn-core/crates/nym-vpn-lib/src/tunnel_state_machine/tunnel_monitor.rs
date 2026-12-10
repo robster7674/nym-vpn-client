@@ -1041,7 +1041,7 @@ impl TunnelMonitor {
         registration_result: MixnetRegistrationResult,
     ) -> Result<StartTunnelResult> {
         let assigned_addresses = registration_result.assigned_addresses;
-        let enable_ipv6 = self.enable_mixnet_ipv6();
+        let enable_ipv6 = self.enable_ipv6();
         let mtu = if let Some(mtu) = self
             .tunnel_parameters
             .tunnel_settings
@@ -1797,15 +1797,17 @@ impl TunnelMonitor {
                 platform_config.enable_routing(false);
             });
 
+            // With the address family header, the device carries IPv6 as well as IPv4.
+            #[cfg(target_os = "freebsd")]
+            tun_config.platform_config(|platform_config| {
+                platform_config.packet_information(true);
+            });
+
             tun::create_as_async(&tun_config).map_err(Error::CreateTunDevice)?
         };
 
         #[cfg(target_os = "freebsd")]
         {
-            use std::os::fd::AsRawFd;
-
-            tun_ipv6::disable_tun_header(tun_device.deref().as_raw_fd())
-                .map_err(|e| Error::CreateTunDevice(tun::Error::Io(e)))?;
             let tun_name = tun_device
                 .deref()
                 .tun_name()
@@ -1936,21 +1938,6 @@ impl TunnelMonitor {
 
     fn enable_ipv6(&self) -> bool {
         self.tunnel_parameters.tunnel_settings.enable_ipv6
-    }
-
-    /// Whether the mixnet tunnel carries IPv6.
-    ///
-    /// Not on FreeBSD: the tun crate opens the device without `TUNSIFHEAD`, and a tun device
-    /// in that mode drops every packet that is not IPv4. Without IPv6 on the tunnel, the
-    /// firewall blocks IPv6 and applications fall back to IPv4 instead of losing packets.
-    fn enable_mixnet_ipv6(&self) -> bool {
-        if cfg!(target_os = "freebsd") {
-            if self.enable_ipv6() {
-                tracing::warn!("IPv6 is not supported in mixnet mode on FreeBSD yet");
-            }
-            return false;
-        }
-        self.enable_ipv6()
     }
 
     fn create_icmp_probe(&self, exit_tunnel_metadata: &TunnelMetadata) -> Result<IcmpProbe> {
