@@ -13,6 +13,7 @@ on:
       - "nym-vpn-core/Cargo.toml"
       - "nym-vpn-core/Cargo.lock"
       - "wireguard/**"
+      - "nym-vpn-core/scripts/freebsd-cross-build.sh"
       - ".env"
       - ".github/workflows/ci-nym-vpn-core-freebsd.yml"
   workflow_dispatch:
@@ -63,3 +64,28 @@ jobs:
             kldload -n pf
             # The ignored tests need root and change the VM's network configuration.
             cargo test --locked $crates --features nym-ipc/daemon --lib --bins -- --include-ignored --test-threads=1
+
+  # aarch64 and riscv64 are tier 3 Rust targets: cross-build them from Linux with nightly and
+  # -Zbuild-std. This checks that they compile and link; the tests run on the FreeBSD hosts.
+  cross-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-freebsd, riscv64gc-unknown-freebsd]
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install the cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm protobuf-compiler
+          rustup toolchain install nightly --profile minimal -c rust-src
+
+      - name: Cross-build
+        run: nym-vpn-core/scripts/freebsd-cross-build.sh ${{ matrix.target }} --tests

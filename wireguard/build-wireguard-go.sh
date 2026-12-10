@@ -177,11 +177,15 @@ function unix_target_triple {
         fi
         echo "${arch}-apple-darwin"
     elif [[ ("${platform}" == "FreeBSD") ]]; then
-        local arch="$(uname -m)"
+        # uname -m gives the machine class (riscv), uname -p the processor (riscv64)
+        local arch="$(uname -p)"
         if [[ ("${arch}" == "amd64") ]]; then
             arch="x86_64"
-        elif [[ ("${arch}" == "arm64") ]]; then
+        elif [[ ("${arch}" == "aarch64") || ("${arch}" == "arm64") ]]; then
             arch="aarch64"
+        elif [[ ("${arch}" == "riscv64") ]]; then
+            # Rust names the riscv64 target riscv64gc
+            arch="riscv64gc"
         fi
         echo "${arch}-unknown-freebsd"
     else
@@ -193,8 +197,8 @@ function unix_target_triple {
 function build_unix {
     echo "Building wireguard-go for $1"
 
-    if [[ "$1" == "aarch64-unknown-freebsd" ]]; then
-        patch_go_freebsd_arm64
+    if [[ "$1" == "aarch64-unknown-freebsd" || "$1" == "riscv64gc-unknown-freebsd" ]]; then
+        patch_go_freebsd
     fi
 
     # Flags for cross compiling
@@ -313,10 +317,10 @@ function build_ios {
     popd
 }
 
-# Go does not allow -buildmode=c-archive on freebsd/arm64 although the runtime supports it. Build
-# the Go tools from a patched copy of GOROOT that lists the platform.
-function patch_go_freebsd_arm64 {
-    echo "Patching the go platform table for freebsd/arm64"
+# Go does not allow -buildmode=c-archive on freebsd/arm64 and freebsd/riscv64 although the runtime
+# supports it. Build the Go tools from a patched copy of GOROOT that lists both platforms.
+function patch_go_freebsd {
+    echo "Patching the go platform table for freebsd/arm64 and freebsd/riscv64"
 
     local real_goroot
     real_goroot=$(go env GOROOT 2>/dev/null)
@@ -325,7 +329,7 @@ function patch_go_freebsd_arm64 {
     rm -rf "$patched_goroot"
     mkdir -p "$patched_goroot"
     cp -R "$real_goroot/." "$patched_goroot/"
-    patch -p1 -f -N -r- -d "$patched_goroot" < "$LIB_DIR/goplatform-freebsd-arm64.diff"
+    patch -p1 -f -N -r- -d "$patched_goroot" < "$LIB_DIR/goplatform-freebsd.diff"
 
     export GOROOT="$patched_goroot"
     export PATH="$GOROOT/bin:$PATH"

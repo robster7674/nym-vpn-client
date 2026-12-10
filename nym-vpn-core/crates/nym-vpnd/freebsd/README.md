@@ -11,8 +11,14 @@ export PATH=/usr/local/go127/bin:$PATH
 cd nym-vpn-core && cargo build --release -p nym-vpnd -p nym-vpnc
 ```
 
-`wireguard-go` needs `-buildmode=c-archive`. Go lists it for FreeBSD/amd64 only, so on arm64 the
-build script builds the Go tools from a patched copy of GOROOT (`libwg/goplatform-freebsd-arm64.diff`).
+`wireguard-go` needs `-buildmode=c-archive`. Go lists it for FreeBSD/amd64 only, so on arm64 and
+riscv64 the build script builds the Go tools from a patched copy of GOROOT
+(`libwg/goplatform-freebsd.diff`).
+
+Supported architectures: amd64, arm64 (aarch64) and riscv64. To cross-build from Linux instead,
+`scripts/freebsd-cross-build.sh <target> [--tests]` downloads the FreeBSD base system as sysroot and
+builds libwg and the binaries; arm64 and riscv64 are tier 3 Rust targets and use nightly with
+`-Zbuild-std`.
 
 ## Install
 
