@@ -204,6 +204,14 @@ this hid a libwg fix from a test run. Fix (5c0f001b9): `rerun-if-changed` on the
   `shutdown(2)`, which FreeBSD refuses with ENOTCONN on a raw socket; the reader only returns at the next routing
   message. The data-path tests did not hang on it, because the destroy itself produces such messages.
 
+- **Go: `-buildmode=c-archive` is refused on freebsd/arm64 and freebsd/riscv64.** The runtime has the library entry
+  points for both (`_rt0_arm64_freebsd_lib`, `_rt0_riscv64_freebsd_lib`), but `internal/platform` lists only
+  freebsd/amd64. The build patches the table (`libwg/goplatform-freebsd.diff`); it should be reported to Go.
+- **indexmap 1.9 under `-Zbuild-std`** (via schemars 0.8): its build script looks for std with an autocfg probe, which
+  cannot see a sysroot built by `-Zbuild-std`, so the crate builds without std and fails. This hits every tier 3
+  target cross-built from Linux (arm64 and riscv64 FreeBSD); native builds with the FreeBSD rust package are not
+  affected. The cross-build script passes `--cfg has_std`. Moving to indexmap 2 (schemars 1) removes the probe.
+
 ## FreeBSD design limits, documented, not fixed
 
 - **A host with its own pf ruleset must add `anchor "nym"` as its first filter rule** (in `/etc/pf.conf`). Otherwise

@@ -8,13 +8,14 @@ Tracking issue: robster7674/nym-vpn-client#1. PRD: [freebsd-port-prd.md](freebsd
 
 ## Where it stands (2026-12-10)
 
-Everything that can be tested without a Nym account is done and passes on FreeBSD 15.1 amd64. The one thing left is a
-full end-to-end run against the Nym network with a test account, on amd64 and arm64:
+Everything that can be tested without a Nym account is done and passes on FreeBSD 15.1 amd64 and riscv64. The one
+thing left is a full end-to-end run against the Nym network with a test account, on amd64, arm64 and riscv64:
 [freebsd-e2e.sh](freebsd-e2e.sh) does it and reports each check as PASS or FAIL.
 
 | Area | State | Tested by |
 | --- | --- | --- |
-| Build: nym-vpnd, nym-vpnc, libwg (amd64, arm64) | done | cross-build; CI workflow `ci-nym-vpn-core-freebsd.yml` (not run yet, see below) |
+| Build: nym-vpnd, nym-vpnc, libwg (amd64, arm64, riscv64) | done | `scripts/freebsd-cross-build.sh`; CI workflow `ci-nym-vpn-core-freebsd.yml` (not run yet, see below) |
+| riscv64: every suite above, root tests and data-path tests included, daemon and rc.d | done | FreeBSD 15.1 riscv64 in QEMU (emulated), see "Sixth round" |
 | Daemon as an rc.d service, IPC over the Unix socket, group check | done | VM: service start/stop, `kill -9` restart, status as a non-root member, stalled clients |
 | WireGuard data path, one hop (wireguard-go on tun) | done | root test against a real WireGuard peer in a vnet jail: IPv4, IPv6, UDP back into the host |
 | WireGuard data path, two hops (netstack entry, in-tunnel proxies, exit on tun) | done | root test against two peers in a vnet jail: ping and TCP through both hops |
@@ -26,7 +27,8 @@ full end-to-end run against the Nym network with a test account, on amd64 and ar
 | Offline monitor | done | 7 tests |
 | Config: atomic writes, unreadable files kept | done | Linux and FreeBSD tests |
 | Real gateways, account, bandwidth, DNS through the tunnel, leaks, reconnect, network change | **open** | needs a test account: `freebsd-e2e.sh` |
-| arm64 | builds and starts; **not connected yet** | `freebsd-e2e.sh` on the arm64 VM |
+| arm64 | builds and starts; test suites not run on arm64 yet; **not connected yet** | the suites and `freebsd-e2e.sh` on the arm64 VM |
+| riscv64 against the Nym network | **open** | `freebsd-e2e.sh` on riscv64 hardware or a VM with network access |
 
 Coverage of the production lines in the port's FreeBSD files: 96.1% (894 of 930). Upstream-facing findings are in
 [freebsd-upstream-issues.md](freebsd-upstream-issues.md).
@@ -277,6 +279,41 @@ What is left needs a kernel fault (a routing socket that cannot be opened or rea
 system (a user name with a NUL byte, `getgrouplist` failing, an authentication that times out in a test that does not
 wait 10 s). The patched lines of the vendored tun crate are all covered.
 
+### Sixth round (2026-12-10): RISC-V
+
+The port builds and passes every test on FreeBSD 15.1 riscv64, in QEMU (`virt` machine, OpenSBI and U-Boot, 4
+emulated harts, 6 GB). Nothing in the port's own code needed changing. What it took:
+
+- **Go**: `-buildmode=c-archive` is refused on freebsd/riscv64 as on freebsd/arm64, although the runtime has the
+  entry point. The platform patch now covers both (`libwg/goplatform-freebsd.diff`), and `build-wireguard-go.sh`
+  applies it for `riscv64gc-unknown-freebsd`. On FreeBSD it now reads the architecture with `uname -p` (`uname -m`
+  says `riscv`).
+- **Rust**: `riscv64gc-unknown-freebsd` (like `aarch64-unknown-freebsd`) is tier 3, without a prebuilt std, so a
+  cross-build uses nightly with `-Zbuild-std`. One dependency, indexmap 1.9 via schemars 0.8, then misdetects std and
+  needs `--cfg has_std`. A native build on a riscv64 FreeBSD host with the rust package needs neither.
+- **`scripts/freebsd-cross-build.sh <target> [--tests]`** does all of it from Linux: it downloads the FreeBSD base
+  system as sysroot, writes clang wrappers, builds the patched Go tools and libwg, and builds the daemon, the CLI and
+  the test binaries. Tested for riscv64gc and aarch64. The CI workflow has a `cross-build` job for both.
+
+Results on riscv64 (all pass; emulated, so slower):
+
+| Suite | As root | As a normal user |
+| --- | --- | --- |
+| routing | 22 | 18 |
+| firewall | 37 | 31 |
+| DNS | 6 | 4 |
+| IPC | 23 | 22 |
+| offline monitor | 7 | |
+| nym-vpnd | 1 | |
+| nym-vpn-lib | 134, both WireGuard data-path tests and the mixnet device test included | |
+
+The daemon answers a non-root group member while three clients stall, restarts cleanly after `kill -9`, and runs
+under the rc.d script (start, restart by daemon(8) after `kill -9`, stop). No suite leaves pf rules, routes, tun
+devices, jails or epairs behind. Coverage was not measured on riscv64; the code is the same as on amd64.
+
+One trap: an out-of-memory kill of QEMU on the host left the guest's UFS root inconsistent, and the next boot
+stopped in single-user mode. `fsck -y /dev/gpt/rootfs` from the single-user shell repaired it.
+
 ### Cross-checking without a VM
 
 `cargo check` and `cargo clippy` for FreeBSD work from Linux with a FreeBSD sysroot for the C dependencies (aws-lc):
@@ -330,8 +367,9 @@ Only the end-to-end run needs anything that is not in the repository: a funded t
 1. On the amd64 VM: build and install the branch, start the service, then
    `NYM_MNEMONIC_FILE=/root/mnemonic daemon -f -o /root/e2e.out sh freebsd-e2e.sh`. Check that every line is PASS.
    Watch `/var/log/nym-vpnd/nym-vpnd.log` during the disconnect: it should take seconds now.
-2. The same on the arm64 VM.
-3. Then, outside the code: report the upstream issues (with Rob's approval, #10), coordinate with Lennet's os-nymvpn,
+2. The same on the arm64 VM, after running the test suites there once (they have only run on amd64 and riscv64).
+3. The same on riscv64, on hardware or in a VM with network access (the QEMU VM here had none).
+4. Then, outside the code: report the upstream issues (with Rob's approval, #10), coordinate with Lennet's os-nymvpn,
    and take PR #11 out of draft.
 
 Decisions that do not block a release: #6 (`if_wg` instead of wireguard-go) and #8 (split tunnelling).
