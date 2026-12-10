@@ -23,7 +23,14 @@ const _TUNSIFHEAD = 0x80047460
 // header in front of it. Its CreateTUN enables IFHEAD mode, but CreateTUNFromFile does not, so a
 // tun device opened elsewhere (here by the Rust daemon) carries packets without that header and
 // every packet ends up shifted by 4 bytes in both directions.
+//
+// It also makes the descriptor non-blocking, so that Go reads it through the poller. A blocking
+// read cannot be interrupted: on close the reader stays inside read(2) and keeps the device open,
+// and wireguard-go's tunDestroy then waits for it for good, so wgTurnOff never returns.
 func prepareTunFd(fd int) error {
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return fmt.Errorf("unable to make the tun non-blocking: %w", err)
+	}
 	ifheadmode := 1
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), _TUNSIFHEAD, uintptr(unsafe.Pointer(&ifheadmode)))
 	if errno != 0 {

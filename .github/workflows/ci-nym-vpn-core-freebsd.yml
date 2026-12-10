@@ -1,0 +1,65 @@
+name: ci-nym-vpn-core-freebsd
+
+# Builds nym-vpnd and nym-vpnc on FreeBSD and runs the FreeBSD test suites, the root tests
+# included, inside a FreeBSD VM on the runner (vmactions/freebsd-vm). The root tests change pf,
+# routes, resolvconf, tun devices, vnet jails and wg(4) interfaces of that VM only.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "nym-vpn-core/crates/**"
+      - "nym-vpn-core/vendor/**"
+      - "nym-vpn-core/Cargo.toml"
+      - "nym-vpn-core/Cargo.lock"
+      - "wireguard/**"
+      - ".env"
+      - ".github/workflows/ci-nym-vpn-core-freebsd.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Dotenv Action
+        uses: xom9ikk/dotenv@v2.4.0
+
+      - name: Build and test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          mem: 12288
+          envs: "RUST_VERSION GOLANG_VERSION"
+          prepare: |
+            set -e
+            pkg install -y git protobuf cmake pkgconf gmake bash curl
+            fetch -o /tmp/go.tgz "https://go.dev/dl/go${GOLANG_VERSION}.freebsd-amd64.tar.gz"
+            tar -C /usr/local -xzf /tmp/go.tgz
+            fetch -o /tmp/rustup.sh https://sh.rustup.rs
+            sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_VERSION}" -c clippy
+          run: |
+            set -e
+            export PATH="/usr/local/go/bin:$HOME/.cargo/bin:$PATH"
+            uname -a
+            rustc -vV
+            go version
+            ./wireguard/build-wireguard-go.sh
+            cd nym-vpn-core
+            crates="-p nym-routing -p nym-firewall -p nym-dns -p nym-ipc -p nym-offline-monitor -p nym-vpn-lib -p nym-vpnd -p nym-vpnc"
+            cargo clippy --locked $crates --features nym-ipc/daemon --tests -- -Dwarnings
+            cargo build --locked -p nym-vpnd -p nym-vpnc
+            kldload -n pf
+            # The ignored tests need root and change the VM's network configuration.
+            cargo test --locked $crates --features nym-ipc/daemon --lib --bins -- --include-ignored --test-threads=1
