@@ -60,7 +60,7 @@ use nym_vpn_lib_types::{
 use super::dns_options_resolver::DnsOptionsResolver;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use super::route_handler::{RouteHandler, RoutingConfig};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use super::tun_ipv6;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use super::tun_name;
@@ -1041,6 +1041,7 @@ impl TunnelMonitor {
         registration_result: MixnetRegistrationResult,
     ) -> Result<StartTunnelResult> {
         let assigned_addresses = registration_result.assigned_addresses;
+        let enable_ipv6 = self.enable_ipv6();
         let mtu = if let Some(mtu) = self
             .tunnel_parameters
             .tunnel_settings
@@ -1073,8 +1074,7 @@ impl TunnelMonitor {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tun_device = Self::create_mixnet_device(
             assigned_addresses.interface_addresses.ipv4,
-            self.enable_ipv6()
-                .then_some(assigned_addresses.interface_addresses.ipv6),
+            enable_ipv6.then_some(assigned_addresses.interface_addresses.ipv6),
             mtu,
         )
         .await?;
@@ -1085,7 +1085,7 @@ impl TunnelMonitor {
                 assigned_addresses.interface_addresses.ipv4,
             ))];
 
-            if self.enable_ipv6() {
+            if enable_ipv6 {
                 interface_addresses.push(IpNetwork::V6(Ipv6Network::from(
                     assigned_addresses.interface_addresses.ipv6,
                 )));
@@ -1126,7 +1126,7 @@ impl TunnelMonitor {
                 entry_gateway_address: assigned_addresses.entry_mixnet_gateway_ip,
             };
 
-            self.set_routes(routing_config, self.enable_ipv6()).await?;
+            self.set_routes(routing_config, enable_ipv6).await?;
         }
 
         let tunnel_conn_data = TunnelConnectionData::Mixnet(MixnetConnectionData {
@@ -1135,15 +1135,11 @@ impl TunnelMonitor {
             entry_ip: assigned_addresses.entry_mixnet_gateway_ip,
             exit_ip: assigned_addresses.exit_mixnet_gateway_ip,
             ipv4: assigned_addresses.interface_addresses.ipv4,
-            ipv6: self
-                .tunnel_parameters
-                .tunnel_settings
-                .enable_ipv6
-                .then_some(assigned_addresses.interface_addresses.ipv6),
+            ipv6: enable_ipv6.then_some(assigned_addresses.interface_addresses.ipv6),
         });
 
         let mut ips = vec![IpAddr::V4(assigned_addresses.interface_addresses.ipv4)];
-        if self.enable_ipv6() {
+        if enable_ipv6 {
             ips.push(IpAddr::V6(assigned_addresses.interface_addresses.ipv6));
         }
         let tunnel_metadata = TunnelMetadata {
@@ -1231,7 +1227,7 @@ impl TunnelMonitor {
         Ok((connection_data, rt))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     async fn start_wireguard_netstack_tunnel(
         &mut self,
         connected_tunnel: ConnectedTunnel,
@@ -1410,7 +1406,7 @@ impl TunnelMonitor {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     async fn start_wireguard_tunnel(
         &mut self,
         connected_tunnel: ConnectedTunnel,
@@ -1781,12 +1777,15 @@ impl TunnelMonitor {
         mtu: u16,
     ) -> Result<AsyncDevice> {
         let tun_device = {
+            // On FreeBSD the address is set with ifconfig after the device exists.
+            #[cfg_attr(target_os = "freebsd", allow(unused_mut))]
             let mut tun_config = tun::Configuration::default();
 
             // rust-tun uses the same name for tunnel type.
             #[cfg(windows)]
             tun_config.tun_name(MIXNET_WINTUN_NAME);
 
+            #[cfg(not(target_os = "freebsd"))]
             tun_config
                 .address(interface_ipv4)
                 .netmask(Ipv4Addr::BROADCAST)
@@ -1798,10 +1797,26 @@ impl TunnelMonitor {
                 platform_config.enable_routing(false);
             });
 
+            // With the address family header, the device carries IPv6 as well as IPv4.
+            #[cfg(target_os = "freebsd")]
+            tun_config.platform_config(|platform_config| {
+                platform_config.packet_information(true);
+            });
+
             tun::create_as_async(&tun_config).map_err(Error::CreateTunDevice)?
         };
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "freebsd")]
+        {
+            let tun_name = tun_device
+                .deref()
+                .tun_name()
+                .map_err(Error::GetTunDeviceName)?;
+            tun_ipv6::set_ipv4_addr(&tun_name, interface_ipv4, None, mtu)
+                .map_err(Error::SetTunDeviceIpv4Addr)?;
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
         if let Some(interface_ipv6) = interface_ipv6 {
             let tun_name = tun_device
                 .deref()
@@ -1833,23 +1848,28 @@ impl TunnelMonitor {
         Ok(tun_device)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     fn create_wireguard_device(
         interface_ipv4: Ipv4Addr,
         interface_ipv6: Option<Ipv6Addr>,
         destination: Option<IpAddr>,
         mtu: u16,
     ) -> Result<AsyncDevice> {
+        // On FreeBSD the address is set with ifconfig after the device exists.
+        #[cfg_attr(target_os = "freebsd", allow(unused_mut))]
         let mut tun_config = tun::Configuration::default();
 
-        tun_config
-            .address(interface_ipv4)
-            .netmask(Ipv4Addr::BROADCAST)
-            .mtu(mtu)
-            .up();
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            tun_config
+                .address(interface_ipv4)
+                .netmask(Ipv4Addr::BROADCAST)
+                .mtu(mtu)
+                .up();
 
-        if let Some(destination) = destination {
-            tun_config.destination(destination);
+            if let Some(destination) = destination {
+                tun_config.destination(destination);
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -1863,6 +1883,10 @@ impl TunnelMonitor {
             .deref()
             .tun_name()
             .map_err(Error::GetTunDeviceName)?;
+
+        #[cfg(target_os = "freebsd")]
+        tun_ipv6::set_ipv4_addr(&tun_name, interface_ipv4, destination, mtu)
+            .map_err(Error::SetTunDeviceIpv4Addr)?;
 
         if let Some(interface_ipv6) = interface_ipv6 {
             tun_ipv6::set_ipv6_addr(&tun_name, interface_ipv6)

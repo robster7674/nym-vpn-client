@@ -245,7 +245,7 @@ impl ConnectedTunnel {
 
             // On non-windows platforms we have direct ownership over the tunnel adapters,
             // so we can shutdown the tunnel right away and return adapters with a tombstone.
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "freebsd")))]
             {
                 child_shutdown_token.cancelled().await;
                 tracing::debug!("Received tunnel shutdown event. Exiting event loop.");
@@ -254,6 +254,22 @@ impl ConnectedTunnel {
                 exit_tunnel.stop();
 
                 Tombstone::with_tun_devices(vec![options.exit_tun, options.entry_tun])
+            }
+
+            // wireguard-go destroys the tun interface when it stops, and FreeBSD's tun_destroy
+            // waits until every descriptor of the device is closed. Holding ours would hang the
+            // stop for good, so close them first. There is no device left to return.
+            #[cfg(target_os = "freebsd")]
+            {
+                child_shutdown_token.cancelled().await;
+                tracing::debug!("Received tunnel shutdown event. Exiting event loop.");
+
+                drop(options.entry_tun);
+                drop(options.exit_tun);
+                entry_tunnel.stop();
+                exit_tunnel.stop();
+
+                Tombstone::default()
             }
 
             // On windows return tunnels as part of tombstone since they own tunnel adapters and should be
@@ -504,6 +520,10 @@ impl ConnectedTunnel {
                 tracing::debug!("Received tunnel shutdown event. Exiting event loop.");
             }
 
+            // FreeBSD: close our descriptor of the exit tun first, see run_using_tun_tun.
+            #[cfg(target_os = "freebsd")]
+            drop(options.exit_tun);
+
             // Windows: do not drop exit tunnel as it owns the underlying tunnel device.
             #[cfg(not(windows))]
             exit_tunnel.stop();
@@ -533,9 +553,14 @@ impl ConnectedTunnel {
                 Tombstone::with_wg_instances(vec![exit_tunnel])
             }
 
-            #[cfg(not(any(windows, target_os = "android")))]
+            #[cfg(not(any(windows, target_os = "android", target_os = "freebsd")))]
             {
                 Tombstone::with_tun_device(options.exit_tun)
+            }
+
+            #[cfg(target_os = "freebsd")]
+            {
+                Tombstone::default()
             }
         });
 

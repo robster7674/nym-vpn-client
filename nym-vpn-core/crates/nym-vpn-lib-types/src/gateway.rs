@@ -145,6 +145,25 @@ impl Recipient {
         })
     }
 
+    /// Parses the 96-byte form: client identity, client encryption key and gateway identity,
+    /// 32 bytes each. The TOML configuration of old daemons stored recipients this way.
+    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, ParseRecipientError> {
+        const KEY_LEN: usize = 32;
+        if bytes.len() != 3 * KEY_LEN {
+            return Err(ParseRecipientError::InvalidFormat);
+        }
+        let (identity, rest) = bytes.split_at(KEY_LEN);
+        let (encryption_key, gateway) = rest.split_at(KEY_LEN);
+        Ok(Recipient {
+            client_identity: ClientIdentity::from_bytes(identity)
+                .map_err(|_| ParseRecipientError::InvalidClientIdentity)?,
+            client_encryption_key: ClientEncryptionKey::from_bytes(encryption_key)
+                .map_err(|_| ParseRecipientError::InvalidClientEncryptionKey)?,
+            gateway: NodeIdentity::from_bytes(gateway)
+                .map_err(|_| ParseRecipientError::InvalidGatewayKey)?,
+        })
+    }
+
     pub fn gateway(&self) -> &NodeIdentity {
         &self.gateway
     }

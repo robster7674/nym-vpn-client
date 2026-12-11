@@ -124,6 +124,9 @@ impl HttpRpc {
                         }
                         Err(e) => {
                             error!("Failed to accept HTTP RPC connection: {}", e);
+                            // Pause, so that a persistent error such as running out of file descriptors
+                            // does not spin the CPU and flood the log.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     }
                 }

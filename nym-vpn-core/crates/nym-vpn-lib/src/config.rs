@@ -56,14 +56,25 @@ impl Default for GlobalConfig {
 }
 
 impl GlobalConfig {
+    /// Reads the global config. A file that cannot be read is kept aside as
+    /// `<name>.unreadable` and the next one is tried: the TOML file if the JSON file was
+    /// unreadable, then the defaults. If an unreadable file cannot be kept, the defaults are used
+    /// without writing them over it.
     pub async fn read_from_config_dir(config_dir: &Path) -> Result<Self> {
-        match Self::read_config(config_dir).await {
-            Ok(config) => Ok(config),
-            Err(err) => {
-                tracing::error!("Failed to read global config file; using default : {err}");
-                let config = GlobalConfig::default();
-                config.write_to_config_dir(config_dir).await?;
-                Ok(config)
+        loop {
+            match Self::read_config(config_dir).await {
+                Ok(config) => return Ok(config),
+                Err(
+                    ref err @ (GlobalConfigError::Read { ref file_path, .. }
+                    | GlobalConfigError::Parse { ref file_path, .. }),
+                ) => {
+                    tracing::error!("Failed to read global config file: {err}");
+                    if !file_path.exists() || !crate::service::keep_unreadable_file(file_path).await
+                    {
+                        return Ok(GlobalConfig::default());
+                    }
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -89,9 +100,9 @@ impl GlobalConfig {
                     file_path: json_config_path,
                     source: err,
                 })?;
-            // Write migrated config back to disk
-            if should_overwrite {
-                config.write_to_config_dir(config_dir).await?;
+            // Write migrated config back to disk. The old version is still readable if this fails.
+            if should_overwrite && let Err(err) = config.write_to_config_dir(config_dir).await {
+                tracing::error!("Failed to write the migrated global config: {err}");
             }
             config
         } else if toml_config_exists {
@@ -107,12 +118,17 @@ impl GlobalConfig {
                     file_path: toml_config_path.clone(),
                     source: err,
                 })?;
-            // Write migrated config back to disk
-            migrated_config.write_to_config_dir(config_dir).await?;
+            // Write migrated config back to disk. The TOML file is removed only once it is.
+            if let Err(err) = migrated_config.write_to_config_dir(config_dir).await {
+                tracing::error!("Failed to write the migrated global config: {err}");
+                return Ok(migrated_config);
+            }
             migrated_config
         } else {
             let config = GlobalConfig::default();
-            config.write_to_config_dir(config_dir).await?;
+            if let Err(err) = config.write_to_config_dir(config_dir).await {
+                tracing::error!("Failed to write the default global config: {err}");
+            }
             config
         };
 
@@ -306,6 +322,64 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
     use tokio::fs;
+
+    /// An unreadable global config is kept aside instead of being overwritten with the defaults,
+    /// and a legacy TOML file next to it is still read.
+    #[tokio::test]
+    async fn unreadable_global_config_files_are_kept() {
+        let (_temp_dir, toml_path, json_path) = setup().await;
+        let dir = json_path.parent().unwrap();
+        fs::write(&json_path, "{ truncated").await.unwrap();
+        fs::write(&toml_path, "network_name = \"sandbox\"\n")
+            .await
+            .unwrap();
+
+        let config = GlobalConfig::read_from_config_dir(dir).await.unwrap();
+        assert_eq!(config.network_name, "sandbox");
+        let kept = dir.join(format!("{DEFAULT_GLOBAL_CONFIG_FILE_JSON}.unreadable"));
+        assert_eq!(fs::read_to_string(&kept).await.unwrap(), "{ truncated");
+        assert!(!toml_path.exists());
+        assert_eq!(
+            GlobalConfig::read_from_config_dir(dir).await.unwrap(),
+            config
+        );
+
+        // A second unreadable file does not replace the first one kept.
+        fs::write(&json_path, "{ again").await.unwrap();
+        let config = GlobalConfig::read_from_config_dir(dir).await.unwrap();
+        assert_eq!(config, GlobalConfig::default());
+        assert_eq!(fs::read_to_string(&kept).await.unwrap(), "{ truncated");
+        let kept_again = dir.join(format!("{DEFAULT_GLOBAL_CONFIG_FILE_JSON}.unreadable.1"));
+        assert_eq!(fs::read_to_string(&kept_again).await.unwrap(), "{ again");
+    }
+
+    /// The global config is written in one step: no temporary file is left, and an existing
+    /// file is replaced.
+    #[tokio::test]
+    async fn the_global_config_is_replaced_atomically() {
+        let (temp_dir, _toml_path, json_path) = setup().await;
+        let config = GlobalConfig {
+            network_name: "sandbox".to_owned(),
+            sentry_monitoring: true,
+        };
+        GlobalConfig::default()
+            .write_to_config_dir(temp_dir.path())
+            .await
+            .unwrap();
+        config.write_to_config_dir(temp_dir.path()).await.unwrap();
+        assert_eq!(
+            GlobalConfig::read_from_config_dir(temp_dir.path())
+                .await
+                .unwrap(),
+            config
+        );
+        let mut entries = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(entries, [json_path.file_name().unwrap()]);
+    }
 
     // Config directory will be deleted on drop
     async fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {

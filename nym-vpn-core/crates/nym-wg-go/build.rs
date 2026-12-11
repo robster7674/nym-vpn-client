@@ -32,9 +32,19 @@ fn main() {
 
     let link_type = match target_os.as_str() {
         "android" => "",
-        "linux" | "macos" | "ios" => "=static",
+        "linux" | "macos" | "ios" | "freebsd" => "=static",
         "windows" => "=dylib",
         _ => panic!("Unsupported platform: {target_os}"),
     };
     println!("cargo:rustc-link-lib{link_type}={lib_prefix}wg");
+
+    // A static libwg is bundled into this crate's rlib, so rebuild the crate when the archive
+    // changes; otherwise a rebuilt libwg.a is silently ignored until something else changes here.
+    if link_type == "=static" {
+        println!("cargo::rerun-if-changed=build.rs");
+        println!(
+            "cargo::rerun-if-changed={}",
+            build_dir.join("libwg.a").display()
+        );
+    }
 }

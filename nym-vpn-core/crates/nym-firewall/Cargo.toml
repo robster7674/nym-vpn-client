@@ -41,3 +41,6 @@ windows = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_System_Wmi",
 ] }
+
+[dev-dependencies]
+tempfile.workspace = true

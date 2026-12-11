@@ -53,3 +53,7 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_Com",
 ]
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }

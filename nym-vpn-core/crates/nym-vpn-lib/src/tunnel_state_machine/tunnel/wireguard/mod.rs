@@ -17,6 +17,8 @@ pub mod dns64;
 pub mod dns_filter_proxy;
 #[cfg(unix)]
 pub mod fd;
+#[cfg(all(test, target_os = "freebsd"))]
+mod freebsd_data_path_tests;
 pub mod two_hop_config;
 
 #[derive(Debug)]

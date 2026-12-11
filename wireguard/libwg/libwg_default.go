@@ -1,4 +1,4 @@
-//go:build (darwin || linux) && !android && !ios
+//go:build (darwin || freebsd || linux) && !android && !ios
 
 /* SPDX-License-Identifier: Apache-2.0
  *
@@ -38,6 +38,13 @@ func wgTurnOn(mtu int, cSettings *C.char, fd int, logSink LogSink, logContext Lo
 		return ERROR_GENERAL_FAILURE
 	}
 	settings := C.GoString(cSettings)
+
+	if err := prepareTunFd(fd); err != nil {
+		logger.Errorf("%s\n", err)
+		// The caller gave up ownership of fd, so close it here instead of leaking the tun.
+		os.NewFile(uintptr(fd), "").Close()
+		return ERROR_GENERAL_FAILURE
+	}
 
 	file := os.NewFile(uintptr(fd), "")
 	tunDevice, err := tun.CreateTUNFromFile(file, mtu)

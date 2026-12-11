@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/tun"]
 members = [
     "crates/nym-apple-network",
     "crates/nym-authorization-service",
@@ -335,6 +336,12 @@ nym-wireguard-types = { git = "https://github.com/nymtech/nym", branch = "vpn/re
 
 nym-bridges = { git = "https://github.com/nymtech/nym-bridges", rev = "b6c34b84b2d8e95864c21ab03ace554b5e675e72" }
 nym-bridges-types = { git = "https://github.com/nymtech/nym-bridges", rev = "b6c34b84b2d8e95864c21ab03ace554b5e675e72" }
+
+# tun 0.8.14 with one FreeBSD change: `PlatformConfig::packet_information`, which sets
+# TUNSIFHEAD so that the mixnet tun device carries IPv6. See vendor/tun/NYM-PATCH.md. Remove once
+# the change is in a tun release.
+[patch.crates-io]
+tun = { path = "vendor/tun" }
 
 # For local development
 # [patch."https://github.com/nymtech/nym"]

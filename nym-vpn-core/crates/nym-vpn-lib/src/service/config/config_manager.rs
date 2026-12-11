@@ -22,7 +22,7 @@ use crate::{
             VpnServiceConfigVersion, geo_exclusion_settings, legacy, profile::ProfileSpecifics,
         },
         error::{Error, GeoExclusionConfigError, Result},
-        read_json_config_file, read_toml_config_file, write_json_config_file,
+        keep_unreadable_file, read_json_config_file, read_toml_config_file, write_json_config_file,
     },
     tunnel_state_machine::{
         DnsOptions, GatewayPerformanceOptions, MixnetTunnelOptions, TunnelSettings,
@@ -58,24 +58,42 @@ impl VpnServiceConfigManager {
     ) -> Result<Self> {
         let toml_config_path = network_config_dir.join(DEFAULT_CONFIG_FILE_TOML);
         let json_config_path = network_config_dir.join(DEFAULT_CONFIG_FILE_JSON);
-        let (config, version) =
+        let mut persist = true;
+        // A file that cannot be read is kept aside, and the next one is tried: the TOML file if
+        // the JSON file was unreadable, then the defaults. Each round moves one file away.
+        let (config, version) = loop {
             match Self::read_from_file(&toml_config_path, &json_config_path).await {
-                Ok((config, version)) => (config, version),
+                Ok(read) => break read,
                 Err(e) => {
                     trace_err_chain!(
                         e,
-                        "Failed to read service config file {}; using default",
+                        "Failed to read service config file {}",
                         json_config_path.display()
                     );
-                    (nym_vpn_lib_types::VpnServiceConfig::default(), None)
+                    let unreadable = if json_config_path.exists() {
+                        &json_config_path
+                    } else if toml_config_path.exists() {
+                        &toml_config_path
+                    } else {
+                        break (nym_vpn_lib_types::VpnServiceConfig::default(), None);
+                    };
+                    if !keep_unreadable_file(unreadable).await {
+                        // Without a copy of an unreadable file, nothing is written over it.
+                        persist = false;
+                        break (nym_vpn_lib_types::VpnServiceConfig::default(), None);
+                    }
                 }
-            };
+            }
+        };
 
         let config_manager = Self {
-            json_config_path: Some(json_config_path),
+            json_config_path: persist.then_some(json_config_path),
             config: Box::new(config),
             tunnel_event_tx,
         };
+        if !persist {
+            return Ok(config_manager);
+        }
 
         // If we didn't read the latest version then write the config straight back to file
         if version != Some(VpnServiceConfigVersion::latest()) {
