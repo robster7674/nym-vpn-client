@@ -27,6 +27,7 @@ import net.nymtech.vpn.model.VpnServiceEvent.*
 import net.nymtech.vpn.model.config.CoreAppConfigProvider
 import net.nymtech.vpn.util.CommandErrorMapper
 import net.nymtech.vpn.util.extensions.asTunnelState
+import nym_secure_enclave.AndroidSecureEnclaveProvider
 import nym_vpn_lib.LogLevel
 import nym_vpn_lib.NoHandle
 import nym_vpn_lib.NymEnvironment
@@ -35,6 +36,7 @@ import nym_vpn_lib.NymVpnServiceCommandException
 import nym_vpn_lib.NymVpnServiceCommandSender
 import nym_vpn_lib.VpnConfig
 import nym_vpn_lib.initLogger
+import nym_vpn_lib_types.ApiRoute
 import nym_vpn_lib_types.DnsServer
 import nym_vpn_lib_types.EntryPoint
 import nym_vpn_lib_types.ExitPoint
@@ -53,6 +55,7 @@ class VpnCoreController(
 	private val foreground: VpnForegroundController,
 	private val tun: VpnTunController,
 	private val appConfigProvider: CoreAppConfigProvider,
+	private val secureEnclaveProvider: AndroidSecureEnclaveProvider,
 ) {
 	companion object {
 		private const val TAG = "core-vpn"
@@ -294,6 +297,11 @@ class VpnCoreController(
 			when (event) {
 				is TunnelEvent.NewState -> handleTunnelState(event)
 				is TunnelEvent.MixnetState -> handleMixnetEvent(event)
+				is TunnelEvent.ApiRoutesChanged -> (coreTunnelState.value as? TunnelState.Connecting)?.let { connecting ->
+					// one line is shown, for the more indirect of the two clients
+					val route = maxOf(event.v1.vpnApi, event.v1.nymApi)
+					events.tryEmit(ConnectingRoute(route.takeIf { it != ApiRoute.DIRECT }, connecting.tunnelType))
+				}
 				is TunnelEvent.AccountState -> events.tryEmit(AccountStateChanged(event.v1))
 				is TunnelEvent.ConfigChanged -> {
 					currentEntry = event.v1.entryPoint
@@ -345,6 +353,10 @@ class VpnCoreController(
 		state = newState
 		events.tryEmit(StateChanged(newState))
 		service.updateForegroundNotification(newState)
+	}
+
+	suspend fun awaitInitialized() {
+		initialized.await()
 	}
 
 	suspend fun <T> requireCoreSender(block: suspend (NymVpnServiceCommandSender) -> T): T {
@@ -414,6 +426,7 @@ class VpnCoreController(
 			userAgent = userAgent,
 			tunProvider = service,
 			connectivityMonitor = service,
+			secureEnclaveProvider = secureEnclaveProvider,
 		)
 
 		val networkStatsEnabled = appConfigProvider.isNetworkStatsEnabled()

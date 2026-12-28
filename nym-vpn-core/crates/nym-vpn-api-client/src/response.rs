@@ -476,7 +476,8 @@ pub struct Authenticator {
 
 pub use nym_bridges_types::{
     ClientConfig as BridgeParameters, PersistedClientConfig as BridgeInformation,
-    quic::ClientOptions as QuicClientOptions, tls::ClientOptions as TlsClientOptions,
+    quic::ClientOptions as QuicClientOptions, ssh::ClientOptions as SshClientOptions,
+    tls::ClientOptions as TlsClientOptions,
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -718,6 +719,11 @@ impl NymErrorResponse {
         self.has_message_id(&[
             "nym-vpn-website.public-api.create-subscription.subscription-already-exists",
         ])
+    }
+
+    /// The device is not registered with the account.
+    pub fn is_device_not_found(&self) -> bool {
+        self.message_id.as_deref() == Some("nym-vpn-website.public-api.device.not-found")
     }
 
     // Each error type shares one message ID; its `code_reference_id` differs per code path.
@@ -979,6 +985,26 @@ mod tests {
         assert!(
             !parse(r#"{"status":"access_denied","message":"Account is not active"}"#)
                 .is_account_not_found()
+        );
+    }
+
+    #[test]
+    fn nym_error_response_device_not_found() {
+        let parse = |raw: &str| serde_json::from_str::<NymErrorResponse>(raw).unwrap();
+
+        assert!(
+            parse(
+                r#"{"status":"access_denied","message":"Device not found","messageId":"nym-vpn-website.public-api.device.not-found"}"#
+            )
+            .is_device_not_found()
+        );
+        assert!(
+            !parse(r#"{"status":"access_denied","message":"Device not found"}"#)
+                .is_device_not_found()
+        );
+        assert!(
+            !parse(r#"{"status":"access_denied","message":"Account not found"}"#)
+                .is_device_not_found()
         );
     }
 

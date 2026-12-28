@@ -19,8 +19,6 @@ mod secure_enclave;
 mod windows;
 
 #[cfg(target_os = "windows")]
-pub use self::windows::KeyStorageBackend;
-#[cfg(target_os = "windows")]
 use self::windows::WindowsSecureEnclaveProvider;
 #[cfg(target_os = "android")]
 use android::AndroidKeyStoreProvider;
@@ -29,9 +27,7 @@ pub use android::{AndroidSecureEnclaveKey, AndroidSecureEnclaveProvider};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use apple::AppleSecureEnclaveProvider;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use apple::{
-    Keychain, KeychainAccess, KeychainError, KeychainItem, KeychainResult, LocalAuthentication,
-};
+pub use apple::{KeychainAccess, KeychainError, KeychainItem, KeychainResult, LocalAuthentication};
 #[cfg(target_os = "linux")]
 use linux::LinuxSecureEnclaveProvider;
 #[cfg(any(
@@ -67,8 +63,8 @@ pub enum SecureEnclaveError {
     Locked,
 
     #[cfg(target_os = "windows")]
-    #[error("Secure enclave backend is unavailable")]
-    BackendUnavailable,
+    #[error("Key storage backend used to create the keys is no longer available")]
+    KeyStorageBackendChanged,
 
     #[error("Other error: {0}")]
     Other(String),

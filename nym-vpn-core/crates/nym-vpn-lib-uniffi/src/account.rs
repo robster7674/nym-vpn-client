@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
-    environment::NymEnvironment, error::VpnError, offline_monitor::NymOfflineMonitor,
-    vpn_service::TunnelStatusListener,
+    environment::NymEnvironment, error::VpnError,
+    local_authentication::shared_local_authentication, offline_monitor::NymOfflineMonitor,
+    vpn_api_client::NymVpnApiClient, vpn_service::TunnelStatusListener,
 };
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -22,11 +23,11 @@ use nym_vpn_account_controller::{
     AccountStateReceiver, NyxdClient,
 };
 use nym_vpn_api_client::types::Platform;
-use nym_vpn_lib::storage::VpnClientOnDiskStorage;
+use nym_vpn_lib::storage::{StorageConfig, VpnClientOnDiskStorage};
 use nym_vpn_lib_types::{
     AccountControllerState, AutologinResponse, DeeplinkClient, DeeplinkKind, GetDeeplinkParams,
     QrPairingConfirmation, QrUrl, RegisterAccountRequest, RegisterAccountResponse, StorableAccount,
-    StoreAccountRequest, StoredAccountMode, TunnelEvent, UserAgent, VpnAccountSummary,
+    StoreAccountRequest, StoredAccountMode, TunnelEvent, VpnAccountSummary,
 };
 
 struct State {
@@ -50,18 +51,28 @@ impl NymAccountController {
     #[uniffi::constructor]
     pub async fn new(
         data_dir: PathBuf,
-        user_agent: UserAgent,
         network_env: Arc<NymEnvironment>,
+        vpn_api_client: Arc<NymVpnApiClient>,
         offline_monitor: Arc<NymOfflineMonitor>,
         event_listener: Arc<dyn TunnelStatusListener>,
     ) -> Result<Self, VpnError> {
         // Storage setup
-        let storage_path = data_dir.join(network_env.network_name());
-        let storage = VpnClientOnDiskStorage::new(&storage_path);
+        let network_name = network_env.network_name();
+        let storage_path = data_dir.join(&network_name);
+        let storage_config = StorageConfig::builder()
+            .base_data_directory(&storage_path)
+            .network_name(&network_name)
+            .local_auth(Some(shared_local_authentication()))
+            .build();
+        let storage = VpnClientOnDiskStorage::new(storage_config)
+            .await
+            .map_err(VpnError::internal)?;
+        let database_key = storage.storage_keys().database_key.clone();
         let sdk_storage_paths = nym_sdk::mixnet::StoragePaths::new_from_dir(&storage_path)
             .map_err(|err| VpnError::InternalError {
                 details: err.to_string(),
-            })?;
+            })?
+            .with_database_key(Some(database_key.clone()));
         let credential_storage = sdk_storage_paths
             .persistent_credential_storage()
             .await
@@ -78,20 +89,14 @@ impl NymAccountController {
             tokio::spawn(bandwidth_controller.run(shutdown_token.child_token().into()));
 
         // AC setup
-        let nym_vpn_api_client = nym_vpn_api_client::VpnApiClient::from_network(
-            network_env.inner().nym_network_details(),
-            Some(user_agent.into()),
-        )
-        .await
-        .map_err(|err| VpnError::InternalError {
-            details: err.to_string(),
-        })?;
+        let nym_vpn_api_client = vpn_api_client.provider.get_client().await;
 
         let nyxd_client = NyxdClient::new(network_env.inner());
         let account_controller_config = nym_vpn_account_controller::AccountControllerConfig {
             data_dir: storage_path,
             storage_paths: sdk_storage_paths,
             network_env: network_env.inner().clone(),
+            database_key,
         };
 
         let connectivity_handle = offline_monitor.inner();
@@ -136,7 +141,9 @@ impl NymAccountController {
     }
 
     pub async fn shutdown_and_wait(&self) {
-        let Some(state) = self.state.lock().await.take() else {
+        // Hold the lock so that concurrent callers wait for the shutdown to complete too
+        let mut state_guard = self.state.lock().await;
+        let Some(state) = state_guard.take() else {
             return;
         };
 

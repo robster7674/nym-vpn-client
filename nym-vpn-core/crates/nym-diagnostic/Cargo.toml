@@ -27,6 +27,7 @@ nym-lp-data.workspace = true
 nym-registration-common.workspace = true
 nym-registration-client.workspace = true
 nym-sdk.workspace = true
+nym-sqlcipher.workspace = true
 nym-topology.workspace = true
 nym-validator-client.workspace = true
 nym-vpn-lib-types = { workspace = true, features = [
@@ -45,12 +46,12 @@ futures.workspace = true
 hickory-resolver = { workspace = true, features = [
     "system-config",
     "tokio",
-    "tls-ring",
-    "https-ring",
+    "tls-aws-lc-rs",
+    "https-aws-lc-rs",
 ] }
 pnet_packet.workspace = true
 rand.workspace = true
-rustls = { workspace = true, features = ["ring"] }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 semver.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

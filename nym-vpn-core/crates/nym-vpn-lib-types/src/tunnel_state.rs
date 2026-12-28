@@ -36,6 +36,40 @@ impl TunnelType {
     }
 }
 
+/// Which kind of API route one shared http client is using while connecting, without any host name.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(feature = "uniffi-bindings", derive(uniffi::Enum))]
+#[cfg_attr(
+    feature = "typescript-bindings",
+    derive(TS),
+    ts(export),
+    ts(export_to = "bindings.ts")
+)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "typescript-bindings", serde(rename_all = "camelCase"))]
+pub enum ApiRoute {
+    Direct,
+    Front,
+    Relay,
+}
+
+/// The route each shared http client uses. The clients fail over on their own, so equal values mean
+/// they are in sync.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(feature = "uniffi-bindings", derive(uniffi::Record))]
+#[cfg_attr(
+    feature = "typescript-bindings",
+    derive(TS),
+    ts(export),
+    ts(export_to = "bindings.ts")
+)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "typescript-bindings", serde(rename_all = "camelCase"))]
+pub struct ApiRoutes {
+    pub vpn_api: ApiRoute,
+    pub nym_api: ApiRoute,
+}
+
 /// Public enum describing the tunnel state
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "uniffi-bindings", derive(uniffi::Enum))]
@@ -310,6 +344,9 @@ pub enum ErrorStateReason {
     /// Device is logged out
     DeviceLoggedOut,
 
+    /// Device is not registered with the account
+    DeviceNotRegistered,
+
     /// Split tunnel needs full disk permissions (macOS only)
     NeedFullDiskPermissions,
 
@@ -360,6 +397,7 @@ impl std::fmt::Display for ErrorStateReason {
             Self::InactiveSubscription => f.write_str("InactiveSubscription"),
             Self::MaxDevicesReached => f.write_str("MaxDevicesReached"),
             Self::DeviceLoggedOut => f.write_str("DeviceLoggedOut"),
+            Self::DeviceNotRegistered => f.write_str("DeviceNotRegistered"),
             Self::NeedFullDiskPermissions => f.write_str("NeedFullDiskPermissions"),
             Self::SplitTunnel => f.write_str("SplitTunnel"),
             Self::NeedsRelaxedIndependenceCriteria => {
