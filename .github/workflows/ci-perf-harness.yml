@@ -1,0 +1,40 @@
+name: ci-perf-harness
+on:
+  pull_request:
+    paths:
+      - "tests/perf/**"
+      - ".github/workflows/ci-perf-harness.yml"
+  push:
+    branches: [develop]
+    paths:
+      - "tests/perf/**"
+      - ".github/workflows/ci-perf-harness.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tests replace cargo, rustup, perf, nym-vpnd and nym-vpnc with
+      # stand-ins, so they need no root, network or Rust toolchain
+      - name: Unit tests
+        working-directory: tests/perf
+        run: python3 -m unittest discover -s tests -t . -v
+
+      # shellcheck is preinstalled on the ubuntu-24.04 image
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          find tests/perf -name '*.sh' -print0 | xargs -0 shellcheck -x

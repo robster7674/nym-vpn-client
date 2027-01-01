@@ -55,7 +55,7 @@ sudo python3 -m perfrun daemon-check --bin-dir /tmp/bin --out /tmp/daemon-check 
 sudo NYM_PERF_MNEMONIC=... python3 -m perfrun run --bin-dir /tmp/bin --out /tmp/results/develop --iperf-server <host>
 python3 -m perfrun report --current /tmp/results/develop --previous /tmp/results/last-week
 sudo ./run-plan.sh ../.. plans/smoke.txt /tmp/results              # several builds in a row
-python3 -m unittest discover -s tests -t .                         # the harness's own tests
+python3 -m unittest discover -s tests -t .                         # the harness's own tests (CI: ci-perf-harness)
 ```
 
 The build uses release settings (fat LTO, line-tables-only debug info, as shipped) without stripping, and `-C force-frame-pointers=yes`, set through environment
