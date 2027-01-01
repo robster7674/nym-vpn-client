@@ -106,6 +106,9 @@ env:
   SCCACHE_REDIS_PASSWORD: ${{ secrets.SCCACHE_REDIS_PASSWORD }}
   SCCACHE_REDIS_EXPIRATION: 86400
 
+permissions:
+  contents: read
+
 jobs:
   build-nym-vpn-app-android:
     name: build-nym-vpn-android (${{ inputs.build_flavor || 'fdroid' }})
@@ -128,6 +131,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          # Nothing here pushes, and the workspace is uploaded as an artifact later
+          persist-credentials: false
 
       - name: Setup sccache
         if: ${{ env.BUILD_FLAVOR != 'fdroid' || env.BUILD_TYPE == 'debug' }}
