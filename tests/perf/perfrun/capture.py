@@ -38,10 +38,16 @@ def perf_script_lines(data: Path, fields: str) -> Iterator[str]:
     proc = subprocess.Popen(["perf", "script", "-i", str(data), "-F", fields], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
     try:
         yield from proc.stdout
+    except BaseException:
+        # The consumer stopped early (its own error, or the generator was closed): perf would stay blocked on the pipe
+        # until then, and its exit status says nothing about why.
+        proc.kill()
+        proc.wait()
+        raise
     finally:
         proc.stdout.close()
-        if proc.wait() != 0:
-            raise RuntimeError(f"perf script -i {data} exited with {proc.returncode}")
+    if proc.wait() != 0:
+        raise RuntimeError(f"perf script -i {data} exited with {proc.returncode}")
 
 
 class Recording:

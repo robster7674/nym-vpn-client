@@ -58,9 +58,17 @@ go_version=$(sed -n 's/^GOLANG_VERSION=//p' .env)
 if [[ -n "$go_version" && "$(go env GOVERSION 2>/dev/null)" != "go$go_version" ]]; then
   goroot="${NYM_PERF_GO_CACHE:-$HOME/.cache/nym-perf-go}/go$go_version"
   if [[ ! -x "$goroot/bin/go" ]]; then
-    mkdir -p "$goroot"
     arch=$(uname -m); arch=${arch/x86_64/amd64}; arch=${arch/aarch64/arm64}
-    curl -sSfL "https://go.dev/dl/go$go_version.linux-$arch.tar.gz" | tar -xz -C "$goroot" --strip-components 1
+    # Checked against Go's published SHA-256, and extracted aside, so a cut-off download never looks like a toolchain.
+    url=${NYM_PERF_GO_URL:-https://dl.google.com/go}/go$go_version.linux-$arch.tar.gz
+    rm -rf "$goroot" "$goroot.tmp"
+    mkdir -p "$goroot.tmp"
+    curl -sSfL -o "$goroot.tmp.tar.gz" "$url"
+    echo "$(curl -sSfL "$url.sha256")  $goroot.tmp.tar.gz" | sha256sum -c --quiet - \
+      || { echo "go$go_version download does not match its checksum" >&2; rm -rf "$goroot.tmp" "$goroot.tmp.tar.gz"; exit 2; }
+    tar -xzf "$goroot.tmp.tar.gz" -C "$goroot.tmp" --strip-components 1
+    rm -f "$goroot.tmp.tar.gz"
+    mv "$goroot.tmp" "$goroot"
   fi
   export PATH="$goroot/bin:$PATH"
 fi
