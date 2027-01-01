@@ -50,7 +50,7 @@ trap finish EXIT
 # Packages and the repo, once. build.sh installs each ref's own Rust and Go; develop's Rust is the default, for inferno.
 if [[ ! -e $HOME_DIR/.provisioned ]]; then
   apt-get update
-  apt-get install -y build-essential git curl jq iperf3 protobuf-compiler pkg-config \
+  apt-get install -y build-essential git curl jq zstd iperf3 protobuf-compiler pkg-config \
     libdbus-1-dev libmnl-dev libnftnl-dev libnm-dev linux-tools-common
   mkdir -p $HOME_DIR
   git clone -q "$REPO_URL" $REPO
@@ -66,6 +66,8 @@ fi
 # perf is per kernel, and unattended upgrades bring new kernels between weekly boots. A failure here is logged, not
 # fatal: the run then fails visibly, with its log in the bucket.
 { apt-get update -q && apt-get install -y "linux-tools-$(uname -r)"; } || echo "WARNING: no perf for kernel $(uname -r)"
+# build.sh keeps its cached binaries zstd-compressed; a VM provisioned before that has no zstd yet.
+command -v zstd >/dev/null || apt-get install -y zstd
 # Kernel frames named, and perf allowed for root without restrictions.
 sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
 
@@ -199,6 +201,9 @@ mkdir -p "$results"
 NYM_PERF_SECRETS=$SECRETS NYM_PERF_PREVIOUS=$previous \
   $REPO/tests/perf/run-plan.sh $REPO $HOME_DIR/plan.txt "$results" "${iperf[@]}" || status=$?
 cp "$LOG" "$results/" || true
+# Each build's binaries go to the bucket too, for re-running perf script on a recording later: compressed, since an
+# unstripped nym-vpnd is about 780 MB. zstd -d gets them back.
+find "$results" -path '*/bin-*' -type f \( -name nym-vpnd -o -name nym-vpnc \) -exec zstd -q --rm -T0 {} \; || true
 # The bucket keeps the results; the VM's disk keeps only the build cache.
 gcloud storage rsync -r "$results" "$BUCKET/$prefix/$STAMP" && rm -rf "$results"
 echo "run plan finished with $status; results in $BUCKET/$prefix/$STAMP"

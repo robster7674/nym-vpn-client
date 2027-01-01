@@ -122,10 +122,24 @@ class BuildTest(unittest.TestCase):
     def test_half_an_entry_is_not_reused(self):
         self.build("main", "a")
         entry = next(p for p in (self.tmp / "cache").iterdir())
-        (entry / "nym-vpnc").unlink()
+        (entry / "nym-vpnc.zst").unlink()
         self.build("main", "b")
         self.assertEqual(self.builds(), 2)
-        self.assertTrue((entry / "nym-vpnc").exists())
+        self.assertTrue((entry / "nym-vpnc.zst").exists())
+
+    def test_entries_are_compressed_and_a_corrupt_one_is_rebuilt(self):
+        self.build("main", "a")
+        entry = next(p for p in (self.tmp / "cache").iterdir())
+        self.assertEqual(sorted(p.name for p in entry.iterdir()), ["COMMIT", "PLANT", "nym-vpnc.zst", "nym-vpnd.zst"])
+        (entry / "nym-vpnd.zst").write_bytes(b"not zstd")
+        again = self.build("main", "b")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("does not decompress", again.stderr)
+        self.assertEqual(self.builds(), 2)
+        self.assertEqual((self.tmp / "b" / "nym-vpnd").read_text(), "clean\n")
+        self.assertTrue(os.access(self.tmp / "b" / "nym-vpnd", os.X_OK))
+        self.build("main", "c")  # the rebuilt entry is whole again
+        self.assertEqual(self.builds(), 2)
 
     def test_old_entries_are_dropped_and_used_ones_kept(self):
         self.build("main", "a")
