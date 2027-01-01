@@ -84,6 +84,16 @@ class ToolsTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"PERF_FAILS": "1"}), self.assertRaises(RuntimeError):
             list(capture.perf_script_lines(self.tmp / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS))
 
+    def test_script_lines_stopped_early_kill_perf_without_a_failure(self):
+        # A perf that never stops writing: closed early, it must be killed, not waited on or reported as failed.
+        self.tool("perf", "#!/bin/sh\necho $$ > \"$(dirname \"$3\")/perf.pid\"\nexec yes 'x 1 2 3'\n")
+        lines = capture.perf_script_lines(self.tmp / "offcpu.data", capture.OFFCPU_SCRIPT_FIELDS)
+        self.assertEqual(next(lines), "x 1 2 3\n")
+        lines.close()  # raises if the exit status were still checked
+        pid = int((self.tmp / "perf.pid").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_fold_leaves_the_header_out(self):
         self.tool("inferno-collapse-perf", COLLAPSE)
         script = capture.perf_script(self.tmp / "oncpu.data", self.tmp / "oncpu.perf-script.txt")

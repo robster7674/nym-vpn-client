@@ -1,4 +1,5 @@
 """build.sh against a small git repo, with cargo and rustup replaced: what is built, what is reused."""
+import hashlib
 import os
 import shutil
 import subprocess
@@ -166,6 +167,37 @@ class BuildTest(unittest.TestCase):
         failed = self.build("main", "a", CALLS="/nonexistent/dir/calls")  # the stand-in cargo fails
         self.assertNotEqual(failed.returncode, 0)
         self.assertFalse((self.tmp / "cache").exists() and any((self.tmp / "cache").iterdir()))
+
+    def go_release(self, checksum_ok=True):
+        """A ref that asks for Go 9.9.9, served from a local folder laid out as dl.google.com/go is."""
+        dist = self.tmp / "go-dist"
+        (dist / "go" / "bin").mkdir(parents=True)
+        (dist / "go" / "bin" / "go").write_text('#!/bin/sh\necho "go version go9.9.9"\n')
+        (dist / "go" / "bin" / "go").chmod(0o755)
+        arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
+        tarball = dist / f"go9.9.9.linux-{arch}.tar.gz"
+        subprocess.run(["tar", "-czf", str(tarball), "-C", str(dist), "go"], check=True)
+        digest = hashlib.sha256(tarball.read_bytes()).hexdigest() if checksum_ok else "0" * 64
+        Path(f"{tarball}.sha256").write_text(digest)
+        (self.repo / ".env").write_text("RUST_VERSION=1.99.1\nGOLANG_VERSION=9.9.9\n")
+        # The libwg build records which go it would run.
+        (self.repo / "wireguard" / "build-wireguard-go.sh").write_text('#!/bin/sh\ncommand -v go > "$CALLS.go"\n')
+        self.commit("go 9.9.9")
+        return {"NYM_PERF_GO_URL": f"file://{dist}", "NYM_PERF_GO_CACHE": str(self.tmp / "go-cache")}
+
+    def test_go_is_downloaded_checked_and_used(self):
+        built = self.build("main", "a", **self.go_release())
+        self.assertEqual(built.returncode, 0, built.stderr)
+        goroot = self.tmp / "go-cache" / "go9.9.9"
+        self.assertEqual(Path(f"{self.tmp / 'calls'}.go").read_text().strip(), str(goroot / "bin" / "go"))
+        self.assertEqual(sorted(p.name for p in (self.tmp / "go-cache").iterdir()), ["go9.9.9"])  # nothing left aside
+
+    def test_go_that_fails_its_checksum_is_not_kept_or_used(self):
+        failed = self.build("main", "a", **self.go_release(checksum_ok=False))
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn("checksum", failed.stderr)
+        self.assertEqual(list((self.tmp / "go-cache").iterdir()), [])
+        self.assertEqual(self.builds(), 0)
 
 
 if __name__ == "__main__":
