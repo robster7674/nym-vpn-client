@@ -22,20 +22,30 @@ settings=$({ cat "$(realpath "$0")" ${patch:+"$patch"}; env | sort | grep -E '^(
   | sha256sum | cut -c1-12)
 cache=${NYM_PERF_BIN_CACHE:-$HOME/.cache/nym-perf-bin}
 entry=$cache/$commit-${plant:-clean}-$settings-$(uname -m)
-files=(nym-vpnd nym-vpnc COMMIT PLANT)
+# Entries hold the binaries zstd-compressed: built for profiling, nym-vpnd alone is about 780 MB.
+binaries=(nym-vpnd nym-vpnc)
 # Entries unused for 30 days go, and so do interrupted copies; nothing else in the folder is touched.
 prune() {
   [[ -d "$cache" ]] || return 0
   find "$cache" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/([0-9a-f]{40}-[^/]*|\.tmp\.[^/]*)' -mtime +30 \
     -exec rm -rf {} + || true
 }
-if [[ -x "$entry/nym-vpnd" && -x "$entry/nym-vpnc" && -f "$entry/COMMIT" && -f "$entry/PLANT" ]]; then
-  echo "reusing the build of ${commit:0:12} ${plant:-clean}"
-  mkdir -p "$bin_dir"
-  (cd "$entry" && cp "${files[@]}" "$bin_dir/")
-  touch "$entry"  # entries are dropped by age since their last use
-  prune
-  exit 0
+restore() {
+  mkdir -p "$bin_dir" || return 1
+  for b in "${binaries[@]}"; do
+    zstd -dqf "$entry/$b.zst" -o "$bin_dir/$b" && chmod +x "$bin_dir/$b" || return 1
+  done
+  cp "$entry/COMMIT" "$entry/PLANT" "$bin_dir/"
+}
+if [[ -f "$entry/nym-vpnd.zst" && -f "$entry/nym-vpnc.zst" && -f "$entry/COMMIT" && -f "$entry/PLANT" ]]; then
+  if restore; then
+    echo "reusing the build of ${commit:0:12} ${plant:-clean}"
+    touch "$entry"  # entries are dropped by age since their last use
+    prune
+    exit 0
+  fi
+  echo "WARNING: the cached build of ${commit:0:12} ${plant:-clean} does not decompress: building again" >&2
+  rm -rf "$entry"
 fi
 
 work=$(mktemp -d)
@@ -95,6 +105,7 @@ echo "$plant" > "$bin_dir/PLANT"
 # Into the cache by rename, so an interrupted copy never looks like an entry. A full disk here costs the reuse, not
 # the build.
 tmp=""
-{ mkdir -p "$cache" && tmp=$(mktemp -d "$cache/.tmp.XXXXXX") && (cd "$bin_dir" && cp "${files[@]}" "$tmp/") \
-  && rm -rf "$entry" && mv "$tmp" "$entry"; } || { echo "WARNING: could not keep the build in $cache" >&2; rm -rf "${tmp:-/nonexistent}"; }
+{ mkdir -p "$cache" && tmp=$(mktemp -d "$cache/.tmp.XXXXXX") \
+  && zstd -q -T0 "$bin_dir/nym-vpnd" -o "$tmp/nym-vpnd.zst" && zstd -q -T0 "$bin_dir/nym-vpnc" -o "$tmp/nym-vpnc.zst" \
+  && cp "$bin_dir/COMMIT" "$bin_dir/PLANT" "$tmp/" && rm -rf "$entry" && mv "$tmp" "$entry"; } || { echo "WARNING: could not keep the build in $cache" >&2; rm -rf "${tmp:-/nonexistent}"; }
 prune

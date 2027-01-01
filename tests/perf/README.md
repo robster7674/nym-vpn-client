@@ -63,7 +63,7 @@ overrides so older refs build the same way, with the Rust version from that ref'
 prebuilt std has no frame pointers, so a few stacks through std are cut short; `--callgraph dwarf` avoids that at
 much larger recordings.
 A build takes over half an hour, so `build.sh` keeps the binaries per commit and plant (`NYM_PERF_BIN_CACHE`, default
-`~/.cache/nym-perf-bin`) and reuses them; a change to `build.sh`, to the plant's patch or to the Cargo and rustc settings
+`~/.cache/nym-perf-bin`, zstd-compressed) and reuses them; a change to `build.sh`, to the plant's patch or to the Cargo and rustc settings
 in the environment builds again, and entries unused for 30 days are deleted.
 Long symbol names are shortened as the perf script text is written: nested generic arguments become `<…>` and
 nothing over 400 characters is kept, because perf's inlined frames otherwise make the text hundreds of KB per sample.
