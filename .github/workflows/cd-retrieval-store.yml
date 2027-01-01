@@ -18,6 +18,9 @@ name: cd-retrieval-store
 on:
   release:
     types: [published]
+  # zizmor: ignore[dangerous-triggers] release-all-platforms is dispatch-only, the
+  # check job only accepts runs whose own event was workflow_dispatch, and nothing
+  # here checks out or runs the triggering run's head: develop and the release tag
   workflow_run:
     workflows: [release-all-platforms]
     types: [completed]
@@ -110,6 +113,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          # This job writes the store: no cache a PR run could have seeded
+          package-manager-cache: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.tag }}
